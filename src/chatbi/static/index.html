@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ChatBI Agent Workbench</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="badge-accent">ChatBI v0.2</span>
+      <strong>Verifiable Analytics &amp; Root-Cause Investigation Agent</strong>
+    </div>
+    <div class="controls">
+      <label>编排模式
+        <select id="modeSelect">
+          <option value="auto">Auto (自适应双速路由)</option>
+          <option value="agent">Fast ReAct Agent</option>
+          <option value="workflow">5-Node Workflow</option>
+          <option value="investigate">Deep Investigation (假设归因)</option>
+        </select>
+      </label>
+      <label>租户行级权限 (AST RLS)
+        <select id="principalSelect"></select>
+      </label>
+      <button id="newSessionBtn" type="button" class="btn-secondary">新建会话</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="chat-pane">
+      <div id="timeline" class="timeline">
+        <div class="empty-hint">
+          <h3>输入自然语言问数或异动归因指令</h3>
+          <p>支持实时 SSE 推理步骤流、BM25 + Embedding 混合检索溯源、<code>sqlglot</code> AST 扇出护栏校验与多租户行权限隔离。</p>
+        </div>
+      </div>
+      <form id="chatForm" class="composer">
+        <input id="messageInput" type="text" placeholder="例如：调查 2018年6月相比7月 不含运费商品金额的变化原因..." required />
+        <button id="sendBtn" type="submit" class="btn-primary">发送</button>
+      </form>
+    </section>
+
+    <aside class="inspector-pane">
+      <div class="card">
+        <h4>实时推理轨迹 (SSE Event Stream)</h4>
+        <ul id="traceList" class="trace-list"></ul>
+      </div>
+      <div class="card">
+        <h4>交付结果与 SQL 护栏凭证</h4>
+        <div id="artifactView" class="artifact-view">暂无产物</div>
+      </div>
+      <div class="card">
+        <h4>Hybrid RAG 知识溯源引用</h4>
+        <div id="citationView" class="citation-view">暂无引用</div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

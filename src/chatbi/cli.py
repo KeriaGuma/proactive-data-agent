@@ -1,0 +1,203 @@
+"""Unified CLI for data import, deterministic queries, interactive ask/investigate, eval worker, and server."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import uvicorn
+from dotenv import load_dotenv
+
+from chatbi.context.embeddings import HTTPEmbedder
+from chatbi.context.hybrid_rag import HybridRetriever
+from chatbi.contracts import AnalysisGoal, Period, Plan, TenantScope, uid
+from chatbi.engine.database import Database, import_olist
+from chatbi.engine.storage import Store, dumps
+from chatbi.guardrails.semantics import ASSETS_ROOT, PROJECT_ROOT, Catalog
+from chatbi.models import HTTPModel
+from chatbi.orchestration.investigation import InvestigationRuntime
+from chatbi.orchestration.runtime import Runtime
+from chatbi.orchestration.tools import Tools
+from chatbi.orchestration.workflow import WorkflowRuntime
+
+
+def _build_tools(
+    database: str,
+    state_db: str,
+    *,
+    semantic_mode: str = "checked",
+    enforce_output: bool = True,
+    policy: str = "planned",
+    context_mode: str = "hybrid",
+    scope_values: list[str] | None = None,
+) -> tuple[Tools, Store, Catalog]:
+    cat = Catalog()
+    store = Store(state_db)
+    scope = (
+        TenantScope(principal="cli_scoped", department="scoped", dimension="buyer_state", allowed_values=scope_values)
+        if scope_values
+        else TenantScope()
+    )
+    db = Database(database, tenant_scope=scope, rls_policies=cat.rls_policies)
+    retriever = None
+    if context_mode == "hybrid":
+        retriever = HybridRetriever(
+            cat,
+            knowledge_dir=ASSETS_ROOT / "knowledge",
+            embedder=HTTPEmbedder.from_env(),
+            store=store,
+        )
+    tools = Tools(
+        db,
+        cat,
+        store,
+        knowledge_dir=ASSETS_ROOT / "knowledge",
+        retriever=retriever,
+        semantic_mode=semantic_mode,
+        enforce_output=enforce_output,
+        policy=policy,
+    )
+    return tools, store, cat
+
+
+def main(argv: list[str] | None = None) -> None:
+    load_dotenv(PROJECT_ROOT / ".env")
+    parser = argparse.ArgumentParser(prog="chatbi", description="ChatBI Agent CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_imp = sub.add_parser("import-olist", help="Import raw Olist CSVs into a fresh read-only DuckDB file")
+    p_imp.add_argument("--raw-dir", type=Path, required=True)
+    p_imp.add_argument("--output", type=Path, default=Path("var/olist.duckdb"))
+
+    p_qry = sub.add_parser("query", help="Compile and execute a deterministic JSON metric Plan without LLM")
+    p_qry.add_argument("--database", default="var/olist.duckdb")
+    p_qry.add_argument("--plan", required=True, help="JSON serialized Plan")
+    p_qry.add_argument("--scope", nargs="*", help="Optional allowed buyer_state codes for AST RLS test")
+
+    p_ask = sub.add_parser("ask", help="Interactive NL2SQL / ChatBI turn via local CLI credentials")
+    p_ask.add_argument("--database", default="var/olist.duckdb")
+    p_ask.add_argument("--state-db", default="var/state.sqlite")
+    p_ask.add_argument("--session", default=uid("session"))
+    p_ask.add_argument("--message", required=True)
+    p_ask.add_argument("--clarification-id")
+    p_ask.add_argument("--runner", choices=["agent", "workflow", "langgraph"], default="agent")
+    p_ask.add_argument("--context-mode", choices=["hybrid", "full"], default="hybrid")
+
+    p_inv = sub.add_parser("investigate", help="Run autonomous root-cause investigation")
+    p_inv.add_argument("--database", default="var/olist.duckdb")
+    p_inv.add_argument("--state-db", default="var/state.sqlite")
+    p_inv.add_argument("--session", default=uid("inv"))
+    p_inv.add_argument("--metric", default="item_sales")
+    p_inv.add_argument("--before", nargs=2, metavar=("START", "END"), required=True)
+    p_inv.add_argument("--after", nargs=2, metavar=("START", "END"), required=True)
+    p_inv.add_argument("--message", default="请分析两期指标变化的结构性原因。")
+    p_inv.add_argument("--scope", nargs="*")
+
+    p_wrk = sub.add_parser("worker", help="Subprocess isolated worker for evaluation harness (reads JSON request from stdin)")
+    p_wrk.add_argument("--database", required=True)
+    p_wrk.add_argument("--state-db", required=True)
+    p_wrk.add_argument("--runner", choices=["agent", "workflow", "langgraph"], default="agent")
+    p_wrk.add_argument("--semantic-mode", choices=["text", "checked"], default="checked")
+    p_wrk.add_argument("--context-mode", choices=["hybrid", "full", "none"], default="hybrid")
+    p_wrk.add_argument("--execution-policy", choices=["legacy", "efficient", "planned"], default="planned")
+    p_wrk.add_argument("--no-output-contracts", action="store_true")
+    p_wrk.add_argument("--no-ambiguity-gate", action="store_true")
+
+    p_srv = sub.add_parser("serve", help="Start FastAPI SSE Workbench server")
+    p_srv.add_argument("--database", default="var/olist.duckdb")
+    p_srv.add_argument("--state-db", default="var/state.sqlite")
+    p_srv.add_argument("--host", default="127.0.0.1")
+    p_srv.add_argument("--port", type=int, default=8010)
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "import-olist":
+        manifest = import_olist(args.raw_dir, args.output)
+        print(dumps(manifest))
+        return
+
+    if args.cmd == "query":
+        cat = Catalog()
+        scope = (
+            TenantScope(principal="cli", department="scoped", dimension="buyer_state", allowed_values=args.scope)
+            if args.scope
+            else TenantScope()
+        )
+        db = Database(args.database, tenant_scope=scope, rls_policies=cat.rls_policies)
+        plan = Plan.model_validate_json(args.plan)
+        sql, checks = cat.compile(plan)
+        tbl = db.execute(sql)
+        print(dumps({"sql": sql, "checks": [c.model_dump() for c in checks], "table": tbl}))
+        return
+
+    if args.cmd == "ask":
+        tools, store, _ = _build_tools(args.database, args.state_db, context_mode=args.context_mode)
+        model = HTTPModel.from_env()
+        rt = (
+            Runtime(model, tools, store, context_mode=args.context_mode)
+            if args.runner == "agent"
+            else WorkflowRuntime(model, tools, store, executor="langgraph" if args.runner == "langgraph" else "python", context_mode=args.context_mode)
+        )
+        state = rt.turn(args.session, args.message, clarification_id=args.clarification_id)
+        print(dumps(state.model_dump(exclude={"messages"})))
+        return
+
+    if args.cmd == "investigate":
+        tools, store, _ = _build_tools(args.database, args.state_db, scope_values=args.scope)
+        model = HTTPModel.from_env()
+        goal = AnalysisGoal(
+            metric=args.metric,
+            before=Period(start=args.before[0], end=args.before[1]),
+            after=Period(start=args.after[0], end=args.after[1]),
+            mode="investigate",
+        )
+        rt = InvestigationRuntime(model, tools, store, goal)
+        state = rt.turn(args.session, args.message)
+        print(dumps(state.model_dump(exclude={"messages"})))
+        return
+
+    if args.cmd == "worker":
+        req = json.loads(sys.stdin.read())
+        tools, store, _ = _build_tools(
+            args.database,
+            args.state_db,
+            semantic_mode=args.semantic_mode,
+            enforce_output=not args.no_output_contracts,
+            policy=args.execution_policy,
+            context_mode=args.context_mode,
+        )
+        model = HTTPModel.from_env()
+        if args.runner == "agent":
+            rt = Runtime(
+                model,
+                tools,
+                store,
+                context_mode=args.context_mode,
+                ambiguity_gate=not args.no_ambiguity_gate,
+            )
+        else:
+            rt = WorkflowRuntime(
+                model,
+                tools,
+                store,
+                executor="langgraph" if args.runner == "langgraph" else "python",
+                context_mode=args.context_mode,
+            )
+        state = rt.turn(
+            req["session_id"],
+            req.get("message", ""),
+            request_id=req.get("request_id"),
+            clarification_id=req.get("clarification_id"),
+        )
+        print(dumps(state))
+        return
+
+    if args.cmd == "serve":
+        from chatbi.api.app import create_app
+        app = create_app(database_path=args.database, state_db_path=args.state_db)
+        uvicorn.run(app, host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()
