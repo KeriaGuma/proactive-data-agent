@@ -1,0 +1,580 @@
+"""Unified tool executor integrating semantic compilation, AST guardrails, Hybrid RAG, and deterministic memoization."""
+from __future__ import annotations
+
+from decimal import Decimal
+from pathlib import Path
+from typing import Callable
+
+from pydantic import Field
+
+from chatbi.context.hybrid_rag import HybridRetriever
+from chatbi.context.sources import CrossSourcePlan, SourceRegistry, rollup
+from chatbi.contracts import (
+    Check,
+    ComparisonPlan,
+    OutputPlan,
+    Plan,
+    State,
+    Status,
+    StreamEvent,
+    Strict,
+    Table,
+    uid,
+)
+from chatbi.engine.cache import ExecutionCache
+from chatbi.engine.database import Database
+from chatbi.engine.storage import Store
+from chatbi.guardrails.comparison import compile_comparison
+from chatbi.guardrails.output import (
+    bind_plan,
+    bind_requirements,
+    deliver,
+    delivery_plan,
+    proposed_bindings,
+    query_scope,
+    validate_bindings,
+)
+from chatbi.guardrails.semantics import Catalog
+from chatbi.guardrails.sql_ast import inspect_sql_semantics
+
+
+class Empty(Strict):
+    pass
+
+
+class Lookup(Strict):
+    structured: bool = True
+
+
+class Query(Strict):
+    plan: Plan | None = None
+    sql: str | None = None
+    output: OutputPlan | None = None
+    bindings: dict[str, str] = Field(default_factory=dict, max_length=20)
+    contract: Plan | None = Field(default=None)
+
+
+class Ask(Strict):
+    term: str = Field(min_length=1, max_length=80)
+    question: str = Field(min_length=1, max_length=500)
+    subject: str | None = Field(default=None, max_length=80)
+
+
+class Finalize(Strict):
+    artifact: str
+    note: str = Field(default="", max_length=500)
+    bindings: dict[str, str] = Field(default_factory=dict, max_length=20)
+
+
+class ComparisonQuery(Strict):
+    comparison: ComparisonPlan
+
+
+class CrossSourceQuery(Strict):
+    cross_source: CrossSourcePlan
+
+
+class Read(Strict):
+    artifact: str
+    offset: int = Field(default=0, ge=0)
+    count: int = Field(default=20, ge=1, le=100)
+
+
+class Compare(Strict):
+    before: str
+    after: str
+    output: OutputPlan | None = None
+    bindings: dict[str, str] = Field(default_factory=dict, max_length=20)
+
+
+class RetrieveKnowledge(Strict):
+    query: str = Field(min_length=1, max_length=200)
+    top_k: int = Field(default=3, ge=1, le=6)
+
+
+class DocumentLookup(Strict):
+    query: str = Field(default="", max_length=100)
+    source_id: str | None = Field(default=None, max_length=80)
+
+
+SPECS = {
+    "execute_sql": (
+        Query,
+        "执行结构化指标计划 plan（优先推荐）或只读自由 SQL，二选一。首次查询可在 output 中声明最终列、排序与 Top N；bindings 映射本次来源列。结束日不含。",
+    ),
+    "execute_comparison": (
+        ComparisonQuery,
+        "一次编译并执行完整两期对比查询（before/after/delta/growth/contribution），包含基期阈值、NULL 排除、排序和 Top N。",
+    ),
+    "execute_cross_source": (
+        CrossSourceQuery,
+        "读取已登记 Markdown 规则与 CSV 映射执行跨源汇总，输出分组、指标、占比、重点标签及行级来源凭证与总额对平校验。",
+    ),
+    "retrieve_knowledge": (
+        RetrieveKnowledge,
+        "通过 BM25 + Embedding 混合检索查询业务手册、指标细则或映射文档片段，返回带文件行号与哈希的证据块。",
+    ),
+    "lookup_document": (
+        DocumentLookup,
+        "按登记 source_id 读取完整规则或映射文档并记录版本快照。",
+    ),
+    "ask_user": (
+        Ask,
+        "仅当业务口径缺失且实质改变计算结果时向用户发起单点澄清。term 填目录标准歧义词或 '其他'。",
+    ),
+    "read_result": (
+        Read,
+        "分页读取本会话已生成的完整结果表。",
+    ),
+    "compare_results": (
+        Compare,
+        "对两个同口径同维度的完整单期可加指标结果计算差额与贡献率。",
+    ),
+    "inspect_schema": (Empty, "读取数据库授权表与字段结构。"),
+    "lookup_semantics": (Lookup, "读取完整语义目录与指标定义。"),
+    "finalize_analysis": (
+        Finalize,
+        "指定验证通过的完整 artifact 交付最终结果，bindings 可修正该 artifact 到最终输出列的映射。",
+    ),
+}
+
+
+def tool_schemas(names=None) -> list[dict]:
+    return [
+        {
+            "type": "function",
+            "function": {"name": name, "description": desc, "parameters": cls.model_json_schema()},
+        }
+        for name, (cls, desc) in SPECS.items()
+        if names is None or name in names
+    ]
+
+
+class Tools:
+    """Stateful tool surface with automatic execution-layer memoization and guardrail checks."""
+
+    def __init__(
+        self,
+        db: Database,
+        catalog: Catalog,
+        store: Store,
+        *,
+        knowledge_dir: Path | None = None,
+        retriever: HybridRetriever | None = None,
+        semantic_mode: str = "checked",
+        enforce_output: bool = True,
+        policy: str = "planned",
+        enable_cache: bool = True,
+        on_event: Callable[[StreamEvent], None] | None = None,
+    ):
+        if semantic_mode not in {"text", "checked"}:
+            raise ValueError("未知语义模式")
+        if policy not in {"legacy", "efficient", "planned"}:
+            raise ValueError("未知执行策略")
+        # Automatically attach catalog RLS policies when tenant scope is restricted
+        self.db = db.with_scope(db.tenant_scope, catalog.rls_policies) if not db.rls_policies else db
+        self.catalog = catalog
+        self.store = store
+        self.knowledge_dir = knowledge_dir
+        self.retriever = retriever
+        self.semantic_mode = semantic_mode
+        self.structured = semantic_mode == "checked"
+        self.enforce_output = enforce_output
+        self.policy = policy
+        self.cache = ExecutionCache(store) if enable_cache else None
+        self.on_event = on_event
+
+    @property
+    def optimized(self) -> bool:
+        return self.policy != "legacy"
+
+    def emit(self, state: State, event_name: str, data: dict) -> None:
+        if self.on_event:
+            self.on_event(StreamEvent(event=event_name, session_id=state.session_id, run_id=state.run_id, data=data))
+
+    def source_registry(self) -> SourceRegistry:
+        if not self.knowledge_dir or not (self.knowledge_dir / "manifest.json").is_file():
+            raise ValueError("source_contract: 未配置跨源资料清单")
+        return SourceRegistry(self.knowledge_dir)
+
+    def cross_requested(self, state: State | None) -> bool:
+        if not state or not self.knowledge_dir or not (self.knowledge_dir / "manifest.json").is_file():
+            return False
+        q = state.question.lower()
+        if any(w in q for w in ("不用csv", "不用规则", "只查数据库")):
+            return False
+        return bool(state.workflow_data.get("previous_cross_source")) or any(
+            w in q for w in ("跨源", "markdown", "csv", "运营组", "regional")
+        )
+
+    def schemas(self, names=None, state: State | None = None) -> list[dict]:
+        automatic = names is None
+        if self.optimized and names is None:
+            names = set(SPECS)
+            if state and state.workflow_data.get("context_loaded"):
+                names -= {"inspect_schema", "lookup_semantics"}
+            if not self.retriever:
+                names.discard("retrieve_knowledge")
+            if not state or not any(
+                a.startswith(("query_", "comparison_", "planned_comparison_", "cross_source_", "delivery_"))
+                for a in state.artifacts
+            ):
+                names -= {"read_result", "finalize_analysis"}
+            if not state or len(state.workflow_data.get("compiled_query_artifacts", [])) < 2:
+                names.discard("compare_results")
+            if not self.knowledge_dir or not (self.knowledge_dir / "manifest.json").is_file():
+                names.discard("lookup_document")
+        schemas = tool_schemas(names)
+        if automatic and not self.cross_requested(state):
+            schemas = [s for s in schemas if s["function"]["name"] not in {"execute_cross_source", "lookup_document"}]
+        if self.semantic_mode == "text" or self.policy != "planned":
+            schemas = [s for s in schemas if s["function"]["name"] not in {"execute_cross_source", "execute_comparison"}]
+        elif automatic and state is not None and self.optimized:
+            if not any(w in state.question for w in ("比较", "同比", "环比", "两期", "增量", "增长", "变化", "比去年", "比上月", "贡献")):
+                schemas = [s for s in schemas if s["function"]["name"] != "execute_comparison"]
+
+        for schema in schemas:
+            fname = schema["function"]["name"]
+            if fname == "execute_sql" and self.semantic_mode == "text":
+                params = schema["function"]["parameters"]
+                params["properties"].pop("plan", None)
+                params["required"] = ["sql"]
+            if fname == "ask_user":
+                schema["function"]["parameters"]["properties"]["term"]["enum"] = [
+                    t["term"] for t in self.catalog.data["ambiguous_terms"]
+                ] + ["其他"]
+
+        def customize(value):
+            if isinstance(value, list):
+                for v in value:
+                    customize(v)
+                return
+            if not isinstance(value, dict):
+                return
+            props = value.get("properties", {})
+            if "metric" in props and "version" in props:
+                props["metric"]["enum"] = sorted(self.catalog.contracts)
+                props["version"]["default"] = self.catalog.version
+                if "start" in props:
+                    props["start"]["default"] = str(self.catalog.spec.start)
+                if "end" in props:
+                    props["end"]["default"] = str(self.catalog.spec.end)
+                if "dimensions" in props:
+                    props["dimensions"]["items"]["enum"] = list(self.catalog.compiler["dimension_sql"])
+            if "role" in props:
+                props["role"]["enum"] = [
+                    *self.catalog.compiler["dimension_sql"],
+                    "before", "after", "delta", "growth", "contribution",
+                ]
+            for v in value.values():
+                customize(v)
+
+        customize(schemas)
+        return schemas
+
+    def bind_output(self, state: State, output: OutputPlan | None, bindings: dict[str, str]) -> dict[str, str]:
+        if self.policy == "legacy":
+            bind_plan(state, output)
+            return {}
+        bind_requirements(state, output)
+        return proposed_bindings(state, output, bindings)
+
+    def _execute_with_memo(self, state: State, cache_kind: str, cache_spec: dict | str, sql: str) -> tuple[Table, bool]:
+        key = (
+            self.cache.make_key(
+                kind=cache_kind,
+                spec=cache_spec,
+                semantic_hash=self.catalog.hash,
+                data_identity=self.db.identity(),
+                scope=self.db.tenant_scope,
+                dialect=self.db.dialect,
+            )
+            if self.cache
+            else None
+        )
+        cached = self.cache.lookup(key) if self.cache else None
+        if cached is not None:
+            state.cache_hits += 1
+            self.store.event(state, {"type": "cache_hit", "kind": cache_kind, "cache_key": key})
+            self.emit(state, "cache_hit", {"kind": cache_kind, "cache_key": key[:12]})
+            return Table.model_validate(cached), True
+        table = self.db.execute(sql)
+        if self.cache and key:
+            self.cache.put(key, cache_kind, table.model_dump(mode="json"))
+        return table, False
+
+    def current_artifact(self, state: State, artifact_id: str) -> dict:
+        item = self.store.get(state.session_id, artifact_id)
+        if item.get("semantic_hash") and item["semantic_hash"] != self.catalog.hash:
+            raise ValueError("结果口径版本已过期，请重新查询")
+        now_id = self.db.identity()
+        if item.get("data_identity") != now_id:
+            raise ValueError("数据快照已变更，不能复用旧结果")
+        if item.get("source_dependencies"):
+            self.source_registry().validate(item["source_dependencies"])
+        return item
+
+    def call(self, state: State, name: str, args: dict) -> dict:
+        if name not in SPECS:
+            raise ValueError(f"不存在的工具: {name}")
+        obj = SPECS[name][0].model_validate(args)
+        for field_name in ("plan", "contract", "comparison"):
+            val = getattr(obj, field_name, None)
+            if val is not None:
+                setattr(obj, field_name, self.catalog.normalize(val))
+
+        if name == "inspect_schema":
+            return {"dialect": self.db.dialect, "columns": self.db.schema()}
+        if name == "lookup_semantics":
+            return self.catalog.context(self.structured)
+        if name == "retrieve_knowledge":
+            if not self.retriever:
+                raise ValueError("未启用混合检索器")
+            bundle = self.retriever.retrieve(obj.query, top_tables=3, top_metrics=3, top_chunks=obj.top_k)
+            for ch in bundle.knowledge_chunks:
+                citation = {k: ch[k] for k in ("chunk_id", "doc_id", "title", "heading", "lines", "doc_sha256")}
+                if citation not in state.rag_citations:
+                    state.rag_citations.append(citation)
+            return {"chunks": bundle.knowledge_chunks, "metrics": [m["id"] for m in bundle.metrics]}
+        if name == "lookup_document":
+            reg = self.source_registry()
+            if obj.source_id:
+                doc = reg.read(obj.source_id)
+                return doc
+            return {"sources": reg.index()}
+        if name == "ask_user":
+            allowed = {t["term"] for t in self.catalog.data["ambiguous_terms"]} | {"其他"}
+            if obj.term not in allowed:
+                raise ValueError("term 必须是目录中的标准歧义词或 '其他'")
+            if obj.term == "其他" and not (obj.subject and obj.subject.strip()):
+                raise ValueError("term='其他' 时必须填写 subject")
+            pending = {
+                "id": uid("question"),
+                "term": obj.subject.strip() if obj.term == "其他" else obj.term,
+                "question": obj.question,
+            }
+            state.pending = pending
+            state.status = Status.WAITING
+            return {"awaiting_user": pending}
+        if name == "execute_sql":
+            if bool(obj.plan) == bool(obj.sql):
+                raise ValueError("plan 与 sql 必须且只能提供一个")
+            bindings = self.bind_output(state, obj.output, obj.bindings)
+            plan = obj.plan
+            if self.semantic_mode == "text" and plan:
+                raise ValueError("文本语义对照组禁用结构化编译器，请编写 SQL")
+            if plan:
+                sql, checks = self.catalog.compile(plan)
+                cache_kind, cache_spec = "compiled_plan", plan.model_dump(mode="json")
+            else:
+                sql = obj.sql
+                inspected = inspect_sql_semantics(sql, state.question, self.db.schema(), obj.contract, self.catalog)
+                if any(c["status"] == "failed" for c in inspected):
+                    reasons = "; ".join(f"{c['name']}: {c['detail']}" for c in inspected if c["status"] == "failed")
+                    raise ValueError(f"business_check: {reasons}")
+                checks = [Check.model_validate(c) for c in inspected]
+                cache_kind, cache_spec = "free_sql", sql
+
+            state.workflow_data["output_locked"] = True
+            table, cache_hit = self._execute_with_memo(state, cache_kind, cache_spec, sql)
+            payload = {
+                "table": table,
+                "sql": sql,
+                "plan": plan.model_dump() if plan else None,
+                "semantic_hash": self.catalog.hash,
+                "checks": [c.model_dump() for c in checks],
+                "engine": self.db.dialect,
+                "data_identity": self.db.identity(),
+                "cache_hit": cache_hit,
+                "row_scope": query_scope(sql, self.db.dialect),
+                "output_bindings": bindings,
+            }
+            aid = self.store.put(state, "query", payload)
+            if plan:
+                state.plans.append({"artifact": aid, **plan.model_dump()})
+                state.workflow_data.setdefault("compiled_query_artifacts", []).append(aid)
+            return {
+                "artifact": aid,
+                "columns": table.columns,
+                "preview": table.rows[:20],
+                "row_count": len(table.rows),
+                "preview_truncated": len(table.rows) > 20,
+                "cache_hit": cache_hit,
+                "checks": payload["checks"],
+                "sql": sql,
+            }
+        if name == "execute_comparison":
+            sql, output, plan_meta, checks = compile_comparison(self.catalog, obj.comparison)
+            self.bind_output(state, output, {})
+            state.workflow_data["output_locked"] = True
+            table, cache_hit = self._execute_with_memo(
+                state, "planned_comparison", obj.comparison.model_dump(mode="json"), sql
+            )
+            payload = {
+                "table": table,
+                "sql": sql,
+                "plan": plan_meta,
+                "checks": checks,
+                "semantic_hash": self.catalog.hash,
+                "engine": self.db.dialect,
+                "data_identity": self.db.identity(),
+                "cache_hit": cache_hit,
+                "row_scope": query_scope(sql, self.db.dialect),
+                "output_bindings": {c.name: c.name for c in obj.comparison.columns},
+            }
+            aid = self.store.put(state, "planned_comparison", payload)
+            state.plans.extend([{"artifact": aid, **plan_meta["before"]}, {"artifact": aid, **plan_meta["after"]}])
+            return {
+                "artifact": aid,
+                "columns": table.columns,
+                "preview": table.rows[:20],
+                "row_count": len(table.rows),
+                "preview_truncated": len(table.rows) > 20,
+                "cache_hit": cache_hit,
+                "checks": checks,
+                "sql": sql,
+            }
+        if name == "execute_cross_source":
+            reg = self.source_registry()
+            rule, mapping, base_plan, sources = reg.prepare(obj.cross_source, self.catalog)
+            sql, base_checks = self.catalog.compile(base_plan)
+            raw_table, cache_hit = self._execute_with_memo(state, "cross_base", base_plan.model_dump(mode="json"), sql)
+            merged_table, coverage, totals, rollup_checks = rollup(raw_table, rule, mapping)
+            receipts = [{**reg.receipt(s), "used_lines": s["used_lines"]} for s in sources]
+            output = OutputPlan(
+                columns=[
+                    {"name": c, "source": c} for c in [rule.group_column, rule.metric, "share", "is_priority"]
+                ],
+                evidence=state.question[:200] or rule.id,
+            )
+            if not state.output_plan:
+                state.output_plan = output
+                state.output_origin = "cross_source_contract"
+            state.workflow_data["output_locked"] = True
+            payload = {
+                "table": merged_table,
+                "sql": sql,
+                "plan": {"cross_source": obj.cross_source.model_dump(mode="json"), "base": base_plan.model_dump()},
+                "checks": [c.model_dump() for c in base_checks] + rollup_checks,
+                "coverage": coverage,
+                "totals": totals,
+                "source_dependencies": [reg.receipt(s) for s in sources],
+                "source_citations": receipts,
+                "semantic_hash": self.catalog.hash,
+                "engine": self.db.dialect,
+                "data_identity": self.db.identity(),
+                "cache_hit": cache_hit,
+                "row_scope": {"limit": None, "order": []},
+                "output_bindings": {c: c for c in merged_table.columns},
+            }
+            aid = self.store.put(state, "cross_source", payload)
+            return {
+                "artifact": aid,
+                "columns": merged_table.columns,
+                "preview": merged_table.rows[:20],
+                "row_count": len(merged_table.rows),
+                "coverage": coverage,
+                "source_citations": receipts,
+                "checks": payload["checks"],
+                "sql": sql,
+            }
+        if name == "read_result":
+            item = self.current_artifact(state, obj.artifact)
+            tbl = item["table"]
+            return {
+                "artifact": obj.artifact,
+                "columns": tbl["columns"],
+                "rows": tbl["rows"][obj.offset : obj.offset + obj.count],
+                "total_rows": len(tbl["rows"]),
+                "offset": obj.offset,
+            }
+        if name == "compare_results":
+            bindings = self.bind_output(state, obj.output, obj.bindings)
+            b_item = self.current_artifact(state, obj.before)
+            a_item = self.current_artifact(state, obj.after)
+            b_plan, a_plan = b_item.get("plan"), a_item.get("plan")
+            if not b_plan or not a_plan or "metric" not in b_plan or "metric" not in a_plan:
+                raise ValueError("compare_results 仅支持两个已编译的单期指标产物")
+            if b_plan["metric"] != a_plan["metric"] or b_plan["dimensions"] != a_plan["dimensions"]:
+                raise ValueError("两期指标或分组维度不一致")
+            metric = b_plan["metric"]
+            if metric not in self.catalog.additive_metrics:
+                raise ValueError("非可加指标不能做线性差额与贡献拆解")
+            if b_plan.get("limit") or a_plan.get("limit"):
+                raise ValueError("禁止在已截断 LIMIT 的分组表上计算贡献")
+            dims = b_plan["dimensions"]
+            k_len = len(dims)
+            b_map = {tuple(r[:k_len]): Decimal(str(r[k_len])) for r in b_item["table"]["rows"]}
+            a_map = {tuple(r[:k_len]): Decimal(str(r[k_len])) for r in a_item["table"]["rows"]}
+            all_keys = sorted(set(b_map) | set(a_map), key=lambda k: [str(x) for x in k])
+            raw_rows = []
+            total_delta = Decimal(0)
+            for k in all_keys:
+                bv = b_map.get(k, Decimal(0))
+                av = a_map.get(k, Decimal(0))
+                dv = av - bv
+                total_delta += dv
+                raw_rows.append((k, bv, av, dv))
+            rows = [
+                [*k, bv, av, dv, (dv / total_delta) if total_delta != 0 else None]
+                for k, bv, av, dv in raw_rows
+            ]
+            cols = [*dims, "before", "after", "delta", "contribution"]
+            comp_table = Table(columns=cols, rows=rows)
+            payload = {
+                "table": comp_table,
+                "sources": [obj.before, obj.after],
+                "plan": {"before": b_plan, "after": a_plan},
+                "semantic_hash": self.catalog.hash,
+                "engine": self.db.dialect,
+                "data_identity": self.db.identity(),
+                "checks": [{"name": "additive_contribution", "status": "passed", "detail": f"总差额={total_delta}"}],
+                "row_scope": {"limit": None, "order": []},
+                "output_bindings": bindings,
+            }
+            aid = self.store.put(state, "comparison", payload)
+            return {"artifact": aid, "columns": cols, "preview": rows[:20], "row_count": len(rows), "total_delta": total_delta}
+        if name == "finalize_analysis":
+            validate_bindings(state.output_plan, obj.bindings)
+            item = self.current_artifact(state, obj.artifact)
+            delivered_id = obj.artifact
+            out_table = Table.model_validate(item["table"])
+            out_meta = None
+            if self.enforce_output and state.output_plan is not None:
+                d_plan = delivery_plan(state.output_plan, item, obj.bindings)
+                out_table, out_meta = deliver(d_plan, item, self.catalog.metrics, self.catalog.dimension_ids)
+                delivered_id = self.store.put(
+                    state,
+                    "delivery",
+                    {
+                        "table": out_table,
+                        "sources": [obj.artifact],
+                        "sql": item.get("sql"),
+                        "plan": item.get("plan"),
+                        "checks": item.get("checks", []),
+                        "semantic_hash": self.catalog.hash,
+                        "engine": self.db.dialect,
+                        "data_identity": self.db.identity(),
+                        "output_plan": d_plan.model_dump(),
+                        "output_origin": state.output_origin,
+                        "delivery": out_meta,
+                    },
+                )
+            state.final = {
+                "artifact": delivered_id,
+                "source_artifact": obj.artifact,
+                "columns": out_table.columns,
+                "row_count": len(out_table.rows),
+                "preview": out_table.rows[:20],
+                "sql": item.get("sql"),
+                "plan": item.get("plan"),
+                "checks": item.get("checks", []),
+                "rag_citations": state.rag_citations,
+                "source_citations": item.get("source_citations", []),
+                "cache_hits": state.cache_hits,
+                "output_plan": state.output_plan.model_dump() if state.output_plan else None,
+                "unverified_note": obj.note,
+            }
+            state.status = Status.COMPLETED
+            return {"delivered": delivered_id, "columns": out_table.columns, "row_count": len(out_table.rows)}
+        raise ValueError(f"未知工具: {name}")
