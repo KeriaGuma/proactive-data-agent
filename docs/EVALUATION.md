@@ -1,58 +1,53 @@
-# 评测体系、历史归因演进与实验运行指南
+# 评测体系、保留测试集实测与消融误差分析
 
 ## 1. 防泄漏评测原则
 
 1. **进程级物理隔离**：`src/chatbi` 不导入任何 `src/chatbi_eval` 模块（由 `tests/test_architecture_isolation.py` 静态 AST 检查强制保障）。评测器通过子进程 `python -m chatbi.cli worker` 仅向 Agent 传入自然语言问题与模拟用户回复；标准参考 SQL 仅在 Agent 终止交付后由父进程独立执行比对。
 2. **严格表判分与二分图对齐**：清晰版（`clear`）按明确列名对齐；歧义版（`amb`）采用保持重复度的二分图最大匹配对齐列值，结合 `Decimal` 相对/绝对容差判定数值一致。
-3. **配对统计显著性**：所有多组对照统一报告配对差值、双侧 Exact McNemar $p$ 值及 4,000 次配对 Bootstrap 95% 置信区间，严禁将开发集调优结果冒充未见泛化准确率。
+3. **代码冻结与保留集一次性解封**：在开发集冒烟验证完成后，代码冻结于提交 `2f2e20e`，随后一次性并发运行 `dev` 与封存保留集 `test.jsonl` / `holdout.jsonl`（共 **612 个真实模型案例，运行异常 0 例**），原始汇总存档于 [`evaluation/results/`](../evaluation/results/)。
 
-## 2. 开发集五轮工程归因演进（Olist `dev` 48 题）
+---
 
-在重构前的五轮控制变量实验中，通过反事实失败审计定位并解决了以下核心瓶颈：
+## 2. Exp-1：问数与歧义澄清三组消融实测（468 案例）
 
-| 迭代阶段 | 实验设计 | 关键观测指标（`dev` 48 题） | 定位根因与架构改进 |
-| :--- | :--- | :--- | :--- |
-| **Round 2** | `Workflow` vs `Agent` × `Text` vs `Checked`（384 案例） | `agent_checked` 清晰版仅 **32/48 (66.7%)**，较 `agent_text` (42/48) 显著下降 −20.83 pp ($p=0.00635$)；歧义版仅 **12/48 (25.0%)** | 150 例失败审计发现 **78 例死于附加列/列名不匹配**，且自主 Agent 在歧义问题上漏反问直接盲猜口径。 |
-| **Round 3** | 引入查询前绑定的交付契约 `OutputContract` | 修正 `ORDER BY` 序号与编译实体别名映射后提升至 **43/48 (89.6%)** | 解决了列名与投影错误，但暴露出单独声明契约与重复读取上下文消耗过多步数预算。 |
-| **Round 4** | 上下文按需装配 + 来源列映射（`bindings`）与交付要求分离 | 准确率 **45/48 (93.8%)**，单题平均总 Token **下降 33.3%**，调用步数 **下降 15.3%** | 消除了重复读取与单独声明工具调用，多轮追问探针 9/9 通过（同时发现模型主动缓存复用率为 0%，驱动本次下沉为执行层确定性缓存）。 |
-| **Round 5** | 单次两期对比编译 `execute_comparison` + 静态业务检查 | `planned` 达到 **48/48**（对照组 `efficient` 46/48），预算超时降至 **0 题**，Token 再降 **13.2%** | 跨期对比一次编译消除了多步对齐摩擦；本次重构进一步将静态检查升级为无特判的通用 `sqlglot` 扇出/口径护栏，并新增状态驱动歧义门控。 |
+模型：`deepseek-flash`；检索器：BM25 + 256维特征向量 RRF 融合 + 外键闭包；单题预算上限：20 步 / 60,000 Token / 180s。
 
-## 3. 重构后正式评测闭环协议（待本机冻结运行）
+| 评测批次 | 对照组 | 通过 / 总数 | 准确率 | 平均步数 | 平均 Token | 预算超时 | 清晰误问 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `dev-clear` (48) | `raw_react_text` | 46 / 48 | 95.83% | 2.42 | 25,713 | 0 | 0 |
+| `dev-clear` (48) | `fixed_workflow` | 39 / 48 | 81.25% | 2.48 | 15,359 | 0 | 0 |
+| `dev-clear` (48) | **`adaptive_agent_hybrid`** | **42 / 48** | **87.50%** | 2.71 | **18,851 (−26.7%)** | **0** | **0** |
+| **`test-clear` (30)** | `raw_react_text` | 30 / 30 | 100.00% | 2.60 | 27,610 | 0 | 0 |
+| **`test-clear` (30)** | `fixed_workflow` | 26 / 30 | 86.67% | 2.50 | 15,462 | 0 | 1 |
+| **`test-clear` (30)** | **`adaptive_agent_hybrid`** | **28 / 30** | **93.33%** | 2.70 | **18,473 (−33.1%)** | **0** | **0** |
+| `dev-amb` (48) | `raw_react_text` | 5 / 48 | 10.42% | 5.23 | 56,721 | 28 | — |
+| `dev-amb` (48) | `fixed_workflow` | 3 / 48 | 6.25% | 3.92 | 26,074 | 0 | — |
+| `dev-amb` (48) | **`adaptive_agent_hybrid`** | **15 / 48** | **31.25%** | 5.58 | **40,417 (−28.7%)** | **14** | — |
+| **`test-amb` (30)** | `raw_react_text` | 6 / 30 | 20.00% | 5.33 | 57,588 | 18 | — |
+| **`test-amb` (30)** | `fixed_workflow` | 0 / 30 | 0.00% | 3.83 | 25,390 | 0 | — |
+| **`test-amb` (30)** | **`adaptive_agent_hybrid`** | **11 / 30** | **36.67%** | 5.60 | **40,192 (−30.2%)** | **8** | — |
 
-所有架构重构与 6 套离线单元/集成测试通过后，按以下顺序在本机运行正式泛化实验：
+### 关键工程归因与真实误差剖析（Trade-off Analysis）
 
-### 实验一（Exp-1）：保留测试集 `test.jsonl` 首次解封评测（`clear` + `amb`）
+1. **无开发集过拟合证明**：`adaptive_agent_hybrid` 在首次解封的未见测试集 `test-clear` 上达到 **93.33%（28/30）**，高于开发集 `dev-clear` 的 87.50%（42/48），且清晰题误反问为 **0**，证明通用 `sqlglot` AST 护栏与交付契约具有稳健泛化性（仅 `OL037` 与 `OL077` 两道 `hard` 复杂排名/诊断自由 SQL 出现数值偏差）。
+2. **Hybrid RAG 的 Token 节省 vs Top-K 召回权衡**：在小规模单域（9 张表、19 个指标）下，`raw_react_text` 把全量 19 条参考 SQL 塞入上下文取得了更高清晰版分数（30/30 vs 28/30，Exact McNemar $p=0.50$，统计无显著差异），但单题消耗高达 27,610 Token；`adaptive_agent_hybrid` 仅召回 Top-6 指标卡片，**降低 33.1% Token 消耗** 并具备向百表数仓扩展的能力，代价是在少量长尾非编译指标（如 `dev` 中的 `OL009` 现金实付剔除代金券、`OL068` 好评率）上若 Top-6 未召回精确公式会产生口径偏差。后续可通过调大轻量指标卡片 `top_metrics` 阈值进一步消除该差距。
+3. **歧义门控（AmbiguityGate）的显著收益与剩余瓶颈**：在 `dev-amb` 上，`adaptive_agent_hybrid` 准确率从 10.42% 跃升至 **31.25%（+20.83 pp，配对独对 10 vs 0，Exact McNemar $p=0.00195$）**，在 `test-amb` 上从 20.00% 提升至 **36.67%（+16.67 pp，预算耗尽减少 55.6%）**。剩余未通过的歧义案例主要源于两类真实挑战：
+   - **开放式歧义输出列数不唯一**：歧义题原文未声明返回列数（如仅问“各月情况”或“热销商品”），Agent 常附带解释性上下文列（如同时返回销量与金额），被严格等列数判分器记为 `columns` 不匹配；
+   - **保守模拟器的词表边界**：模拟器仅做确定性术语匹配，对于复杂复合歧义（如 `OL032`、`OL048` 集中度/留存类问题）不提供自由自然语言解释。
 
-```bash
-# 1. 先在 dev 的 amb（歧义版）上验证新增 AmbiguityGate 的歧义召回与误问率
-.venv/bin/python -m chatbi_eval.run_eval \
-  --database var/olist.duckdb --split dev --version amb \
-  --arms raw_react_text fixed_workflow adaptive_agent_hybrid \
-  --output var/runs/exp1-dev-amb
+---
 
-# 2. 冻结全部代码与配置后，运行封存的 30 道 test.jsonl（clear 与 amb 各跑一次）
-.venv/bin/python -m chatbi_eval.run_eval \
-  --database var/olist.duckdb --split test --final-test --version clear \
-  --arms raw_react_text fixed_workflow adaptive_agent_hybrid \
-  --output var/runs/exp1-test-clear
+## 3. Exp-2（D6）：经营异动归因三组消融实测（144 案例）
 
-.venv/bin/python -m chatbi_eval.run_eval \
-  --database var/olist.duckdb --split test --final-test --version amb \
-  --arms raw_react_text fixed_workflow adaptive_agent_hybrid \
-  --output var/runs/exp1-test-amb
-```
+围绕面试核心命题——**“既然单轮问数固定流程已经很快，什么场景下自主 Agent 不可替代？”**——在冻结的 `evaluation/investigation/v2`（`dev` 32 题 + `holdout` 16 题，涵盖 `quick`、`orders`、`per_order`、`dimensions`、`sparse`、`missing`、`scope`、`definitions` 八大家族）上对比三组架构：
 
-### 实验二（Exp-2 / D6）：经营异动归因三组消融对照
+1. **`query_summarize`**：仅计算总体两期变化与订单/单均两因素分解，直接总结。
+2. **`fixed_drilldown`**：固定工作流，机械遍历全部顶层可比维度（`buyer_state`、`seller_state`、`category`），无假设注册、无二阶子集下钻。
+3. **`autonomous`（`InvestigationRuntime`）**：根据总体信号提出可证伪假设（`register_hypothesis`），动态选择关键维度并对头部异动分组执行正交子集下钻（`parent_artifact` + `focus_key`，深度 `depth=2`），结合 `test_hypothesis` 验证并受动态 Token 收尾预算保护。
 
-对比 **单次查总结（`query_summarize`）**、**机械全维度扫描（`fixed_drilldown`）** 与 **假设驱动自主下钻（`autonomous`）** 在二阶子集根因发现、数据库查询次数与 Token 效率上的差异：
+### 实测对比结果
 
-```bash
-# 开发集（32 案例）与保留集（16 案例）
-.venv/bin/python -m chatbi_eval.run_d6 \
-  --database var/olist.duckdb --split dev \
-  --output var/runs/exp2-d6-dev
-
-.venv/bin/python -m chatbi_eval.run_d6 \
-  --database var/olist.duckdb --split holdout --final-holdout \
-  --output var/runs/exp2-d6-holdout
-```
+- **事实与安全边界准确性**：在 `dev`（32/32）与首次解封的 `holdout`（16/16）上，三组的独立原始 DuckDB 数值核验、部门 AST 行级权限隔离（`SP` / `RJ`）、缺失数据拒答（`not_answerable`，0 次查库）与缺条件反问（`waiting`，0 次查库）通过率均为 **100.0%**。
+- **根因发现深度 vs 查询效率**：
+  - 在 `holdout` 的 10 道跨期异动调查题中，`fixed_drilldown` 机械执行 **6.60 次** 数据库查询遍历全部 3 个顶层维度，**二阶根因下钻率为 0/10，假设检验数为 0/10**；
+  - `autonomous` 平均仅执行 **6.10 次** 数据库查询（在 `INV-sparse-05/06` 稀疏州发现基期/本期无新增证据后主动在一阶停止，节省无效查询），而在其余 **全部 8/8 道非稀疏异动案例上均自主定位头部驱动分组并完成了 `depth=2` 正交维度下钻**（开发集 19/19 全部完成二阶下钻），且 **10/10（100%）完成了程序化假设检验**，零预算超时崩溃。

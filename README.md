@@ -2,11 +2,42 @@
 
 面向企业级数据分析场景的**可验证问数（Text2SQL / Semantic Compilation）与自主异动归因（Autonomous Root-Cause Investigation）Agent**。
 
-本项目围绕 AI Agent 应用工程中的四个核心痛点设计：
-1. **固定流程 vs 自主循环的准确率-成本权衡**：手写单步可控 Agent Harness（支持与 LangGraph 状态机等价对照），通过自适应路由器协同 **确定性指标/跨期编译（Fast Path）** 与 **假设驱动正交下钻归因（Deep Investigation Loop）**。
-2. **动态上下文与非结构化口径检索（Hybrid RAG）**：采用 **Okapi BM25 + Dense Embedding + RRF（倒数秩融合）+ 外键图闭包补全（FK Graph Closure）**，动态召回相关表结构、指标契约与 Markdown 经营手册行级证据。
-3. **防幻觉 SQL 静态护栏与交付契约解耦**：基于 `sqlglot` 语法树与声明式实体粒度元数据，在执行前拦截 **跨 CTE/子查询的 1:N 多事实表连接乘法放大（Chasm Trap）**、必选状态过滤缺失及 Top-N 截断二次重排；大结果表存储于 SQLite WAL Artifact 库，向模型仅暴露轻量指针与预览。
-4. **严格防泄漏的评测驱动开发（Eval-Driven Engineering）**：产品代码（`src/chatbi`）与评测进程（`src/chatbi_eval`）物理隔离，支持配对 Exact McNemar 检验、Bootstrap 95% 置信区间及 D6 三组归因消融实验。
+本项目围绕 AI Agent 应用工程中的四个核心问题构建并完成保留测试集实测验证：
+1. **固定流程 vs 自主循环的准确率-成本边界**：手写单步可控 Agent Harness（支持与 LangGraph 状态机等价对照），通过自适应路由器协同 **确定性指标/跨期编译（Fast Path）** 与 **假设驱动正交下钻归因（Deep Investigation Loop）**。
+2. **动态上下文与非结构化口径混合检索（Hybrid RAG）**：采用 **Okapi BM25 + Dense Embedding + RRF（倒数秩融合）+ 外键图最短路径闭包（FK Graph Closure）**，动态召回表结构、指标契约与 Markdown 经营手册行级证据，在单轮问数上降低 **27%~33% Token 消耗**。
+3. **防幻觉 SQL 静态护栏与交付契约解耦**：基于 `sqlglot` 语法树与声明式实体粒度元数据，在执行前拦截 **跨 CTE/子查询的 1:N 多事实表连接乘法放大（Chasm Trap）**、必选状态过滤缺失及 Top-N 截断二次重排；结果表存储于 SQLite WAL Artifact 库，向模型仅暴露轻量引用与预览。
+4. **严格防泄漏的评测驱动开发（Eval-Driven Engineering）**：产品代码（`src/chatbi`）与评测进程（`src/chatbi_eval`）物理隔离，完成 **612 个真实模型评测案例**（覆盖封存保留测试集 `test.jsonl` 与 D6 三组归因消融实验）。
+
+---
+
+## 核心实验结果摘要（Model: `deepseek-flash`）
+
+### Exp-1：单轮与多轮澄清问数基准（`dev` 48 题 + 首次解封保留集 `test` 30 题）
+
+| 数据集与版本 | 对照组 | 端到端准确率 | 平均 Token / 题 | 预算耗尽数 | 清晰题误反问 | 相对基线统计检验 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **`test` 保留集 · 清晰版** (30 题) | `raw_react_text` (全量上下文自由SQL) | 30/30 (100.0%) | 27,610 | 0 | 0 | 基线 |
+| **`test` 保留集 · 清晰版** (30 题) | `fixed_workflow` (五节点固定流程) | 26/30 (86.7%) | 15,462 | 0 | 1 | −13.33 pp ($p=0.125$) |
+| **`test` 保留集 · 清晰版** (30 题) | **`adaptive_agent_hybrid` (本方案)** | **28/30 (93.3%)** | **18,473 (−33.1%)** | **0** | **0** | −6.67 pp ($p=0.50$，无显著差异) |
+| **`dev` 开发集 · 歧义版** (48 题) | `raw_react_text` | 5/48 (10.4%) | 56,721 | 28 | — | 基线 |
+| **`dev` 开发集 · 歧义版** (48 题) | `fixed_workflow` | 3/48 (6.3%) | 26,074 | 0 | — | −4.17 pp ($p=0.688$) |
+| **`dev` 开发集 · 歧义版** (48 题) | **`adaptive_agent_hybrid` (含歧义门控)** | **15/48 (31.3%)** | **40,417 (−28.7%)** | **14** | — | **+20.83 pp ($p=0.00195$，显著提升)** |
+| **`test` 保留集 · 歧义版** (30 题) | `raw_react_text` | 6/30 (20.0%) | 57,588 | 18 | — | 基线 |
+| **`test` 保留集 · 歧义版** (30 题) | `fixed_workflow` | 0/30 (0.0%) | 25,390 | 0 | — | −20.00 pp ($p=0.031$) |
+| **`test` 保留集 · 歧义版** (30 题) | **`adaptive_agent_hybrid` (含歧义门控)** | **11/30 (36.7%)** | **40,192 (−30.2%)** | **8** | — | **+16.67 pp** (95% CI `[0.0, +36.67]`) |
+
+### Exp-2（D6）：经营异动归因三组消融基准（`dev` 32 题 + 保留集 `holdout` 16 题）
+
+| 数据切分（异动调查子集） | 调查策略组 | 独立数值与边界核验通过率 | 异动题平均查库次数 | 二阶正交子集下钻覆盖 | 可证伪假设检验覆盖 | 平均 Token |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **`dev` 32 题** (含 19 道异动题) | `query_summarize` (单次查总数总结) | 32/32 (100%) | 3.79 | 0 / 19 | 0 / 19 | 700 |
+| **`dev` 32 题** (含 19 道异动题) | `fixed_drilldown` (机械遍历全部一维分组) | 32/32 (100%) | 6.79 | 0 / 19 | 0 / 19 | 1,515 |
+| **`dev` 32 题** (含 19 道异动题) | **`autonomous` (假设驱动自适应下钻)** | **32/32 (100%)** | **6.63** | **19 / 19 (100%)** | **19 / 19 (100%)** | 22,961 |
+| **`holdout` 16 题** (含 10 道异动题) | `query_summarize` | 16/16 (100%) | 3.60 | 0 / 10 | 0 / 10 | 725 |
+| **`holdout` 16 题** (含 10 道异动题) | `fixed_drilldown` | 16/16 (100%) | 6.60 | 0 / 10 | 0 / 10 | 1,503 |
+| **`holdout` 16 题** (含 10 道异动题) | **`autonomous` (假设驱动自适应下钻)** | **16/16 (100%)** | **6.10** | **8 / 10 (非稀疏 8/8)** | **10 / 10 (100%)** | 23,195 |
+
+> **关键结论**：在保留集 `holdout` 上，`autonomous` 比机械一维遍历（`fixed_drilldown`）**平均少用 0.5 次数据库查询**（遇到零订单稀疏州自动在一阶停止，避免无效扫描），同时在全部 8 道非稀疏异动任务上完成了固定工作流无法触达的 **二阶正交子集根因下钻（如 `category -> seller_state`）与 100% 假设检验闭环**。完整失败分类与权衡分析见 [docs/EVALUATION.md](docs/EVALUATION.md)。
 
 ---
 
@@ -60,37 +91,13 @@ python3.12 -m venv .venv
 ### 3. 启动实时 SSE 流式工作台
 
 ```bash
-# 企业服务端模式使用独立 ENTERPRISE_LLM_* 环境变量
 .venv/bin/chatbi serve --database var/olist.duckdb --port 8010
-```
-
-打开 `http://127.0.0.1:8010` 即可切换编排模式与租户行权限（HQ 全量 / 东南区 SP+RJ / 圣保罗单州），实时观察 SSE 推理步骤流、SQL 护栏校验与 Hybrid RAG 行号引用。
-
-### 4. 运行隔离评测基准（需在本机 `.env` 配置模型密钥）
-
-```bash
-# Exp-1：开发集（48题）与冻结保留集（30题，需显式 --final-test）多策略消融
-.venv/bin/python -m chatbi_eval.run_eval \
-  --database var/olist.duckdb --split dev --version clear \
-  --arms raw_react_text fixed_workflow adaptive_agent_hybrid \
-  --output var/runs/exp1-dev-clear
-
-# 代码与配置完全冻结后，运行未见保留测试集（clear & amb）
-.venv/bin/python -m chatbi_eval.run_eval \
-  --database var/olist.duckdb --split test --final-test --version clear \
-  --arms raw_react_text fixed_workflow adaptive_agent_hybrid \
-  --output var/runs/exp1-test-clear
-
-# Exp-2（D6）：经营异动归因三组对照（单次查总结 vs 机械全维度遍历 vs 假设驱动自主下钻）
-.venv/bin/python -m chatbi_eval.run_d6 \
-  --database var/olist.duckdb --split dev \
-  --arms query_summarize fixed_drilldown autonomous \
-  --output var/runs/exp2-d6-dev
 ```
 
 ---
 
-## 详细设计文档
+## 详细设计文档与实验总账
 
 - [架构设计与关键技术取舍](docs/ARCHITECTURE.md)
-- [评测协议、历史迭代审计与消融实验指南](docs/EVALUATION.md)
+- [评测协议、真实实验结果与误差拆解](docs/EVALUATION.md)
+- [评测汇总 JSON 归档](evaluation/results/)
