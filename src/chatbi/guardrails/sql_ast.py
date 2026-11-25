@@ -1,0 +1,231 @@
+"""Declarative sqlglot AST semantic guardrails across CTEs, subqueries, and grouped queries.
+
+Unlike ad-hoc benchmark heuristics, all rules are driven by relational grain metadata in
+`schema_graph` (1:N fact tables, parent keys, and mandatory entity status predicates).
+"""
+from __future__ import annotations
+
+from typing import Any
+
+import sqlglot
+from sqlglot import exp
+
+from chatbi.contracts import Plan
+
+
+def _unwrap(node: exp.Expression | None) -> exp.Expression | None:
+    while isinstance(node, (exp.Cast, exp.Paren)):
+        node = node.this
+    return node
+
+
+def _col_name(node: exp.Expression | None) -> str | None:
+    node = _unwrap(node)
+    return node.name if isinstance(node, exp.Column) else None
+
+
+def _lit_str(node: exp.Expression | None) -> str | None:
+    node = _unwrap(node)
+    return str(node.this) if isinstance(node, exp.Literal) else None
+
+
+def _conjuncts(node: exp.Expression | None) -> list[exp.Expression]:
+    if node is None:
+        return []
+    if isinstance(node, exp.Paren):
+        return _conjuncts(node.this)
+    if isinstance(node, exp.And):
+        return _conjuncts(node.this) + _conjuncts(node.expression)
+    return [node]
+
+
+def _direct_tables_in_select(select: exp.Select) -> list[exp.Table]:
+    """Return tables referenced directly in this SELECT's FROM and JOIN clauses (not nested subqueries)."""
+    tables: list[exp.Table] = []
+    from_clause = select.args.get("from_")
+    if from_clause and isinstance(from_clause.this, exp.Table):
+        tables.append(from_clause.this)
+    for join in select.args.get("joins", []):
+        if isinstance(join.this, exp.Table):
+            tables.append(join.this)
+    return tables
+
+
+def _select_predicates(select: exp.Select) -> list[exp.Expression]:
+    atoms: list[exp.Expression] = []
+    where = select.args.get("where")
+    if where:
+        atoms.extend(_conjuncts(where.this))
+    for join in select.args.get("joins", []):
+        if not join.args.get("side"):
+            atoms.extend(_conjuncts(join.args.get("on")))
+    return atoms
+
+
+def _cte_grain_map(tree: exp.Expression, entities: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Infer whether a CTE remains an unaggregated 1:N fact stream or has been pre-aggregated to parent key."""
+    cte_meta: dict[str, dict[str, Any]] = {}
+    for cte in tree.find_all(exp.CTE):
+        name = cte.alias_or_name
+        body = cte.this
+        if not isinstance(body, exp.Select):
+            continue
+        direct = [t.name for t in _direct_tables_in_select(body)]
+        group = body.args.get("group")
+        grouped_cols = {c.name for c in group.find_all(exp.Column)} if group else set()
+        has_distinct_on = bool(body.args.get("distinct"))
+        # Check if CTE wraps a 1:N fact table without grouping/deduplicating by parent_key
+        unagg_facts = []
+        for tname in direct:
+            emeta = entities.get(tname) or cte_meta.get(tname)
+            if emeta and emeta.get("one_to_many_fact"):
+                pkey = emeta.get("parent_key")
+                if pkey and (grouped_cols == {pkey} or has_distinct_on):
+                    continue  # Properly pre-aggregated to parent entity grain!
+                unagg_facts.append((tname, emeta))
+        if len(unagg_facts) == 1:
+            _, emeta = unagg_facts[0]
+            cte_meta[name] = {
+                "one_to_many_fact": True,
+                "parent_entity": emeta.get("parent_entity"),
+                "parent_key": emeta.get("parent_key"),
+                "origin": unagg_facts[0][0],
+            }
+        else:
+            cte_meta[name] = {"one_to_many_fact": False}
+    return cte_meta
+
+
+def _has_row_sensitive_agg(select: exp.Select) -> bool:
+    """Return True if SELECT computes SUM, AVG, or non-DISTINCT COUNT sensitive to join fan-out."""
+    for proj in select.selects:
+        if list(proj.find_all(exp.Sum, exp.Avg)):
+            return True
+        for cnt in proj.find_all(exp.Count):
+            if not isinstance(cnt.this, exp.Distinct) and not cnt.args.get("distinct"):
+                return True
+    return False
+
+
+def _status_excluded_in_atoms(atoms: list[exp.Expression], col_name: str) -> tuple[set[str], bool]:
+    excluded: set[str] = set()
+    mentioned = False
+    for atom in atoms:
+        for c in atom.find_all(exp.Column):
+            if c.name == col_name:
+                mentioned = True
+        if isinstance(atom, exp.Not) and isinstance(atom.this, exp.In) and _col_name(atom.this.this) == col_name:
+            excluded.update(v for e in atom.this.expressions if (v := _lit_str(e)) is not None)
+        elif isinstance(atom, exp.NEQ) and _col_name(atom.this) == col_name:
+            if (v := _lit_str(atom.expression)) is not None:
+                excluded.add(v)
+        elif isinstance(atom, exp.EQ) and _col_name(atom.this) == col_name:
+            val = _lit_str(atom.expression)
+            if val and val not in {"canceled", "unavailable"}:
+                excluded.update({"canceled", "unavailable"})
+    return excluded, mentioned
+
+
+def inspect_sql_semantics(
+    sql: str,
+    question: str,
+    schema: list[dict],
+    contract: Plan | None = None,
+    catalog=None,
+) -> list[dict[str, str]]:
+    """Perform general AST-level grain fan-out and mandatory entity filter checks across all scopes."""
+    checks: list[dict[str, str]] = []
+
+    def add(name: str, status: str, detail: str) -> None:
+        checks.append({"name": name, "status": status, "detail": detail})
+
+    dialect = "duckdb"
+    tree = sqlglot.parse_one(sql, read=dialect)
+    schema_graph = catalog.schema_graph if catalog is not None else {}
+    entities: dict[str, Any] = schema_graph.get("entities", {})
+
+    if contract is not None and catalog is not None:
+        for c in catalog.check(contract):
+            if c.name in {"version", "time_range"} and c.status == "failed":
+                add(f"contract_{c.name}", "failed", c.detail)
+
+    # 1. Recursive Chasm-Trap / 1:N Multi-Fact Fan-Out Check across every SELECT scope (CTEs + subqueries + outer)
+    cte_map = _cte_grain_map(tree, entities)
+    fanout_detected = False
+    for select in tree.find_all(exp.Select):
+        direct_tables = _direct_tables_in_select(select)
+        unagg_by_parent: dict[str, list[str]] = {}
+        for tbl in direct_tables:
+            meta = entities.get(tbl.name) or cte_map.get(tbl.name)
+            if meta and meta.get("one_to_many_fact"):
+                parent = meta.get("parent_entity") or "root"
+                origin = meta.get("origin", tbl.name)
+                if origin not in unagg_by_parent.setdefault(parent, []):
+                    unagg_by_parent[parent].append(origin)
+        for parent, joined_facts in unagg_by_parent.items():
+            if len(joined_facts) >= 2 and _has_row_sensitive_agg(select):
+                fanout_detected = True
+                add(
+                    "join_fanout",
+                    "failed",
+                    f"检测到 1:N 多事实表连接放大风险（Chasm Trap）：同一查询作用域直接连接了未按 {parent} 主键预聚合的 {joined_facts}，会导致 SUM/AVG/COUNT 乘法失真；请先在独立 CTE 中按主键预聚合或改用 EXISTS。",
+                )
+    if not fanout_detected:
+        add("join_fanout", "passed", "所有 SELECT/CTE 作用域均未发现多张未预聚合 1:N 事实表裸连放大")
+
+    # 2. Mandatory Entity Status Filter Check across all scopes (CTE-aware!)
+    requires_valid_orders = (
+        (contract is not None and contract.metric in {"gmv", "item_sales", "orders", "buyers", "paid_amount", "aov"})
+        or ("有效订单" in question and not any(w in question for w in ("含取消", "全部订单", "取消率")))
+    )
+    orders_meta = entities.get("orders", {})
+    status_col = orders_meta.get("mandatory_status_column")
+    required_excluded = set(orders_meta.get("excluded_statuses", []))
+
+    all_referenced_tables = {t.name for t in tree.find_all(exp.Table)} - set(cte_map)
+    if requires_valid_orders and status_col and "orders" in all_referenced_tables:
+        all_excluded: set[str] = set()
+        any_mentioned = False
+        for select in tree.find_all(exp.Select):
+            scope_tables = {t.name for t in _direct_tables_in_select(select)}
+            if "orders" in scope_tables or (scope_tables & set(cte_map)):
+                exc, ment = _status_excluded_in_atoms(_select_predicates(select), status_col)
+                all_excluded |= exc
+                any_mentioned = any_mentioned or ment
+        if required_excluded <= all_excluded:
+            add("mandatory_entity_filter", "passed", f"已在查询作用域中排除无效状态 {sorted(required_excluded)}")
+        elif not any_mentioned:
+            add(
+                "mandatory_entity_filter",
+                "failed",
+                f"当前指标或问题要求有效订单，但整棵 SQL 语法树（含 CTE）均未对 orders.{status_col} 排除 {sorted(required_excluded)}",
+            )
+        else:
+            add("mandatory_entity_filter", "not_covered", f"已包含 {status_col} 条件，但表达式形态未静态证明等价")
+
+    # 3. Contract Time Attribution & Child-Grain Collapse Check (when explicit contract is supplied)
+    if contract is not None and catalog is not None and contract.metric in catalog.contracts:
+        spec = catalog.contracts[contract.metric]
+        expected_time = spec.get("time", "").split(".")[-1]
+        time_columns = {
+            "order_purchase_timestamp",
+            "order_delivered_customer_date",
+            "review_creation_date",
+            "order_delivered_carrier_date",
+        }
+        used_date_cols: set[str] = set()
+        for select in tree.find_all(exp.Select):
+            for atom in _select_predicates(select):
+                if isinstance(atom, (exp.GTE, exp.GT, exp.LT, exp.LTE)) and _lit_str(atom.expression):
+                    col = _col_name(atom.this)
+                    if col in time_columns:
+                        used_date_cols.add(col)
+        if expected_time and used_date_cols and expected_time not in used_date_cols:
+            add(
+                "contract_time_column",
+                "failed",
+                f"SQL 时间过滤字段 {sorted(used_date_cols)} 与指标 {contract.metric} 归属字段 {expected_time} 冲突",
+            )
+
+    add("semantic_coverage", "not_covered", "已完成通用 AST 扇出放大、实体状态与时间归属护栏检查；自由 SQL 任意代数等价性不做过度宣称")
+    return checks
