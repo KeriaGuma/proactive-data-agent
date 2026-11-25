@@ -1,0 +1,13 @@
+{
+  "scope": "eight pre-implementation development probes of one regional cross-source family; not independent generalization",
+  "files": {
+    "dev.jsonl": "cc19f9c2192415437c47e420b29943ad56f13f53feb60876971737f065699c7a"
+  },
+  "source_files": {
+    "assets/documents/manifest.json": "0ce65e1d1ce527561d28877ba2ab20210b1a3946638b07b6709be2b5ff9875cc",
+    "assets/documents/regional_rules.md": "39b81facc8dad0228ad0672b892bf8144eed7c77db2a88aa7c3ce79e41391cd6",
+    "assets/documents/ops_regions.csv": "66eea01d6cd9e20b82a68764541b7f39f4873a651e30992dc57212e02c56b41a"
+  },
+  "reference_method": "independent SQL with explicit frozen mapping VALUES and direct order/item/customer aggregation; no product compiler or merger",
+  "old_test_access": false
+}

@@ -1,0 +1,14 @@
+{
+  "seed": 20261026,
+  "test_share": 0.4,
+  "files": {
+    "dev.jsonl": {
+      "tasks": 48,
+      "sha256": "354be0755220f16bbdfe99e8e849b73d2a638923680ccd8550b004ea2e139473"
+    },
+    "test.jsonl": {
+      "tasks": 30,
+      "sha256": "3b83c9cade9f993eaaba2654b55a3b86fd5d6b320198f13334bec14769a65d85"
+    }
+  }
+}
