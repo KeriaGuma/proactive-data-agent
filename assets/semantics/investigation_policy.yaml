@@ -1,0 +1,29 @@
+schema_version: 1
+id: olist-investigation-v1
+package: olist_v1
+coverage_basis: observed_public_sample
+investigation_metrics: [item_sales, gmv]
+denominator: orders
+denominator_dimensions: [month, buyer_state]
+observed_days_expression: COUNT(DISTINCT CAST(o.order_purchase_timestamp AS DATE))
+max_database_executions: 8
+max_depth: 3
+required_columns:
+  orders: [order_id, order_status, order_purchase_timestamp]
+  order_items: [order_id, price, freight_value]
+unavailable_requirements:
+  refund_events: Olist未登记实际退款流水，不能计算退款与净收款。
+  payment_event_time: 支付记录没有独立支付发生时间，已有paid_amount按订单下单时间归属。
+  cost: 缺少成本事实及毛利定义。
+  causal_proof: 观察数据及贡献拆解不能证明活动、流量或质量等因果解释。
+  enterprise_complete: 公开样本观测覆盖不构成企业上游全量完整性认证。
+  published_definition: 尚未发布的业务定义需要维护者确认，不能在本次分析中猜测。
+per_order_definitions:
+  item_sales: 不含运费商品金额/同范围有效订单数，独立于已有含运费aov。
+  gmv: 含运费GMV/同范围有效订单数，与既有aov采用相同金额基础。
+decomposition: symmetric_two_factor
+guidance: >-
+  比较有效订单的商品金额或GMV，以当前授权样本为范围。
+  根据观察决定查看订单规模、对应每单金额、月份天数、买家州、类目或卖家州。
+  月度金额与日均金额分别标注；不把类目订单去重数当可加量。
+  结果只支持事实与贡献观察，不能从同期物流或评分推出销售变化原因。

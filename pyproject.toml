@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chatbi-agent"
+version = "0.2.0"
+description = "Enterprise ChatBI & Autonomous Root-Cause Investigation Agent with Hybrid RAG and SQL AST Guardrails"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "duckdb>=1.4,<2",
+    "pydantic>=2.7,<3",
+    "PyYAML>=6,<7",
+    "sqlglot>=28,<40",
+    "httpx>=0.28,<1",
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.30,<1",
+    "python-dotenv>=1,<2",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10"]
+baseline = ["langgraph>=1,<2"]
+postgres = ["psycopg2-binary>=2.9,<3"]
+
+[project.scripts]
+chatbi = "chatbi.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

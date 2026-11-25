@@ -1,0 +1,63 @@
+tables:
+  - orders
+  - order_items
+  - customers
+  - sellers
+  - products
+  - order_payments
+  - order_reviews
+  - product_category_name_translation
+  - geolocation
+dimension_sql:
+  month: strftime({time}, '%Y-%m')
+  buyer_state: c.customer_state
+  seller_state: s.seller_state
+  category: p.product_category_name
+dimension_joins:
+  buyer_state:
+    - JOIN customers c ON c.customer_id=o.customer_id
+  seller_state:
+    - JOIN sellers s ON s.seller_id=i.seller_id
+  category:
+    - LEFT JOIN products p ON p.product_id=i.product_id
+metric_joins:
+  buyers:
+    - JOIN customers c ON c.customer_id=o.customer_id
+additive_metrics:
+  - gmv
+  - item_sales
+  - paid_amount
+  - orders
+integer_metrics:
+  - orders
+comparison_dimensions:
+  - buyer_state
+  - seller_state
+  - category
+dimension_dictionaries:
+  buyer_state: state
+  seller_state: state
+dimension_aliases:
+  customer_state: buyer_state
+  product_category_name: category
+scope:
+  dimension: buyer_state
+  label: 买家州
+  dictionary: state
+free_sql_enabled: true
+metric_units:
+  gmv: BRL
+  item_sales: BRL
+  orders: orders
+  buyers: buyers
+  aov: BRL
+  paid_amount: BRL
+  on_time_rate: ratio
+  avg_review: score
+  late_ship_rate: ratio
+customer_spec:
+  id: olist_enterprise
+  name: Olist E-Commerce Analytics
+  currency: BRL
+  start: "2017-01-01"
+  end: "2018-09-01"

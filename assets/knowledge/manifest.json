@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "sources": [
+    {
+      "id": "regional-policy",
+      "path": "regional_rules.md",
+      "kind": "rules",
+      "title": "自建演示运营分组规则",
+      "version": "demo-1",
+      "demonstration": true,
+      "sha256": "39b81facc8dad0228ad0672b892bf8144eed7c77db2a88aa7c3ce79e41391cd6"
+    },
+    {
+      "id": "ops-regions",
+      "path": "ops_regions.csv",
+      "kind": "mapping",
+      "title": "自建买家州到运营组映射",
+      "version": "demo-1",
+      "demonstration": true,
+      "sha256": "66eea01d6cd9e20b82a68764541b7f39f4873a651e30992dc57212e02c56b41a"
+    }
+  ]
+}
