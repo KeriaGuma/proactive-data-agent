@@ -1,8 +1,5 @@
-# Olist 电商语义层：指标口径手册（v0.1 草稿，2026-10-26）
-#
-# 这是产品线（D12）的知识层唯一来源：Agent 检索它，业务评测集按它标注，`olist/knowledge/check.py`
-# 逐条执行其中的参考 SQL。口径冲突的地方写在 ambiguous_terms 里，作为反问的对象。
-# 数据事实见 docs/DEVELOPMENT.md 3.2 节。货币单位：巴西雷亚尔（BRL）。
+# Olist 电商语义层：指标口径与实体关系契约
+# 货币单位：巴西雷亚尔（BRL），数据窗口：2017-01-01 至 2018-08-31。
 
 meta:
   database: olist
@@ -52,7 +49,7 @@ rules:
       sellers.seller_state / seller_city，需在问题里明确是卖家。
 
 # ── 指标 ──
-# definition 是给人看的中文口径；sql 是全量（R1 有效时间窗）的参考查询，check.py 会执行它。
+# definition 为业务口径描述；sql 为全量有效时间窗参考表达式。
 metrics:
   - id: gmv
     name: GMV（成交总额）
@@ -512,7 +509,7 @@ dimensions:
     pc_gamer: 电竞电脑
     portateis_cozinha_e_preparadores_de_alimentos: 厨房小家电
 
-# Product contracts added in the independent chatbi-agent fork.
+# Structured compilation contracts for grain-safe SQL generation.
 contract_version: olist-v0.1
 contracts:
   late_ship_rate:
