@@ -105,12 +105,11 @@ INVESTIGATION_SPECS = {
     ),
 }
 
-INVESTIGATION_PROMPT = """你是企业经营异动归因分析 Agent。分析目标（指标、基期、本期、过滤范围）已锁定，严禁篡改口径。
+INVESTIGATION_PROMPT = """你是企业经营异动归因分析 Agent。分析目标（指标、期间、过滤范围）已由用户在结构化 goal 中锁定（assessment.status=ready），严禁篡改口径或发起多余澄清。
 调查策略：
-1. 先调用 analyze_overview 获取总体两期变化、订单量与单均分解、以及日历天数差异观察。
-2. 根据总体信号自主选择调查方向（不机械遍历所有维度）：可先 register_hypothesis 登记假设，再调用 analyze_dimension 查看关键维度贡献；若发现头部异动分组（如某州或某类目贡献主导），可传入 parent_artifact 与 focus_key 继续向正交维度下钻（例如 category -> seller_state）。
-3. 调用 test_hypothesis 用真实 artifact ID 验证假设，接受被事实推翻的假设。
-4. 证据充分时立即调用 finish_investigation 交付结构化归因报告；数值贡献仅代表结构拆解，不得编造促销、流量或外部因果结论。每次只调用一个工具。"""
+1. 若 goal.mode == 'query'（单期快速查询）：调用 analyze_overview 获取该期间事实后，立即调用 finish_investigation 结束，不要调用 clarify_investigation。
+2. 若 goal.mode == 'investigate'（两期异动归因）：先调用 analyze_overview 获取总体两期变化、订单量与单均两因素分解及日历日均观察；再根据信号自主选择调查方向（可 register_hypothesis 登记假设，调用 analyze_dimension 查看关键维度贡献，并对头部异动分组传入 parent_artifact 与 focus_key 继续向正交维度做二阶下钻，再用 test_hypothesis 验证假设）。
+3. 证据充分时立即调用 finish_investigation 交付结构化归因报告；数值贡献仅代表结构拆解，不得编造促销、流量或外部因果结论。每次只调用一个工具。"""
 
 
 class InvestigationTools:
@@ -193,7 +192,7 @@ class InvestigationTools:
         if state and state.workflow_data.get("analysis_finish_soon"):
             allowed &= {"finish_investigation"}
         if self.goal.resolved_mode == "query":
-            allowed -= {"analyze_dimension", "register_hypothesis", "test_hypothesis", "revise_investigation"}
+            allowed -= {"analyze_dimension", "register_hypothesis", "test_hypothesis", "revise_investigation", "clarify_investigation"}
         obs_ids = [o["artifact"] for o in inv.observations] if inv else []
         out = []
         for name, (cls, desc) in INVESTIGATION_SPECS.items():
@@ -264,7 +263,7 @@ class InvestigationTools:
             m_sql, _ = self.catalog.compile(m_plan)
             m_tbl = self._run_sql(state, inv, "inv_overview_m", m_plan.model_dump(mode="json"), m_sql)
             sql_parts.append(m_sql)
-            val = _dec(m_tbl.rows[0][0]) or Decimal(0)
+            val = _dec(m_tbl.rows[0][0])
             ord_cnt = None
             if denom_ok:
                 o_plan = Plan(metric="orders", start=p.start, end=p.end, filters=goal.filters)
@@ -272,18 +271,20 @@ class InvestigationTools:
                 o_tbl = self._run_sql(state, inv, "inv_overview_o", o_plan.model_dump(mode="json"), o_sql)
                 ord_cnt = int(o_tbl.rows[0][0] or 0)
             days = (date.fromisoformat(p.end) - date.fromisoformat(p.start)).days
-            daily = val / Decimal(days) if days else None
-            per_order = (val / Decimal(ord_cnt)) if (ord_cnt and ord_cnt > 0) else None
+            daily = (val / Decimal(days)) if (val is not None and days) else None
+            per_order = (val / Decimal(ord_cnt)) if (val is not None and ord_cnt and ord_cnt > 0) else None
             rows.append([label, p.start, p.end, val, ord_cnt, per_order, days, daily])
 
         stats: dict = {"metric": goal.metric, "unit": self.catalog.metric_unit(goal.metric), "deltas": {}, "warnings": []}
+        if any(r[3] is None for r in rows):
+            stats["warnings"].append("存在无匹配订单的稀疏周期，指标值为 NULL（不视作 0）。")
         if len(rows) == 2:
             old, new = rows
             for name, idx in (("value", 3), ("orders", 4), ("per_order", 5), ("daily_value", 7)):
                 a, b = _dec(old[idx]), _dec(new[idx])
                 stats["deltas"][name] = (b - a) if (a is not None and b is not None) else None
             dv = stats["deltas"]["value"]
-            stats["growth"] = (dv / old[3]) if (dv is not None and old[3] != 0) else None
+            stats["growth"] = (dv / old[3]) if (dv is not None and old[3] is not None and old[3] != 0) else None
             if old[6] != new[6]:
                 stats["warnings"].append("两期日历天数不同；请结合日均金额（daily_value）判断真实波动。")
             # Symmetric two-factor Shapley decomposition: delta_V = delta_orders * avg_per_order + avg_orders * delta_per_order
@@ -638,6 +639,11 @@ class QuerySummarizeRunner:
         state = State(session_id=session_id, question=message)
         inv = Investigation(goal=self.goal, binding=self.tools.binding(), assessment=self.tools.assess())
         state.workflow_data["investigation"] = inv.model_dump(mode="json")
+        if inv.assessment["status"] == "needs_clarification":
+            state.pending = {"id": uid("question"), "term": "分析目标", "question": "；".join(inv.assessment["issues"])}
+            state.status = Status.WAITING
+            self.store.save(state)
+            return state
         if inv.assessment["status"] != "ready":
             inv.stop_reason = inv.assessment["status"]
             self.tools.build_report(state, inv, complete=False)
@@ -680,6 +686,11 @@ class FixedDrilldownRunner:
         state = State(session_id=session_id, question=message)
         inv = Investigation(goal=self.goal, binding=self.tools.binding(), assessment=self.tools.assess())
         state.workflow_data["investigation"] = inv.model_dump(mode="json")
+        if inv.assessment["status"] == "needs_clarification":
+            state.pending = {"id": uid("question"), "term": "分析目标", "question": "；".join(inv.assessment["issues"])}
+            state.status = Status.WAITING
+            self.store.save(state)
+            return state
         if inv.assessment["status"] != "ready":
             inv.stop_reason = inv.assessment["status"]
             self.tools.build_report(state, inv, complete=False)
@@ -688,9 +699,10 @@ class FixedDrilldownRunner:
             return state
         started = time.monotonic()
         bundle = {"overview": self.tools.overview(state, inv), "dimensions": []}
-        for dim in self.tools.dimensions():
-            inv = self.tools.load(state)
-            bundle["dimensions"].append(self.tools.analyze_dimension(state, inv, AnalyzeDimension(dimension=dim)))
+        if self.goal.resolved_mode == "investigate" and self.goal.before is not None:
+            for dim in self.tools.dimensions():
+                inv = self.tools.load(state)
+                bundle["dimensions"].append(self.tools.analyze_dimension(state, inv, AnalyzeDimension(dimension=dim)))
         inv = self.tools.load(state)
         fin_schema = [s for s in self.tools.schemas(state=state) if s["function"]["name"] == "finish_investigation"]
         reply = self.model.complete(

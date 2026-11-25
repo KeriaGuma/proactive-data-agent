@@ -166,7 +166,7 @@ class Runtime:
                     "ambiguity_check",
                     {"unresolved_terms": [s.term for s in unresolved]},
                 )
-                if unresolved and fresh_turn:
+                if unresolved:
                     top = unresolved[0]
                     state.messages.append(
                         {

@@ -1,8 +1,10 @@
-"""Exp-1 Benchmark CLI: Single/Multi-arm evaluation on dev (48) and sealed hold-out test (30)."""
+"""Exp-1 Benchmark CLI: Concurrent multi-arm evaluation on dev (48) and sealed hold-out test (30)."""
 from __future__ import annotations
 
 import argparse
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -53,6 +55,7 @@ def main() -> None:
     p.add_argument("--version", choices=["clear", "amb"], default="clear")
     p.add_argument("--arms", nargs="+", choices=list(ARMS), default=["adaptive_agent_hybrid"])
     p.add_argument("--limit", type=int, default=0, help="0 = full split")
+    p.add_argument("--workers", type=int, default=6, help="Concurrent evaluation workers")
     p.add_argument("--final-test", action="store_true", help="Explicitly unseal test.jsonl after code freeze")
     p.add_argument("--output", type=Path, required=True)
     args = p.parse_args()
@@ -69,6 +72,7 @@ def main() -> None:
         "version": args.version,
         "arms": args.arms,
         "task_count": len(tasks),
+        "workers": args.workers,
         "model": os.getenv("CHATBI_MODEL", "deepseek-chat"),
         "embedding_model": os.getenv("CHATBI_EMBEDDING_MODEL", "deterministic-hash-256"),
         "normalizer": NORMALIZER_VERSION,
@@ -79,26 +83,56 @@ def main() -> None:
     }
     (args.output / "config.json").write_text(dumps(config) + "\n", encoding="utf-8")
 
-    by_arm: dict[str, list[dict]] = {a: [] for a in args.arms}
-    for task in tasks:
-        for arm_name in args.arms:
-            rec = evaluate_case(task, args.version, ARMS[arm_name], args.database, args.output / arm_name / task["id"])
-            by_arm[arm_name].append(rec)
+    jobs = [(idx, task, arm_name) for idx, task in enumerate(tasks) for arm_name in args.arms]
+    results_map: dict[tuple[str, str], dict] = {}
+    write_lock = threading.Lock()
+
+    def run_one(job):
+        _, task, arm_name = job
+        rec = evaluate_case(task, args.version, ARMS[arm_name], args.database, args.output / arm_name / task["id"])
+        with write_lock:
             with (args.output / "results.jsonl").open("a", encoding="utf-8") as f:
                 f.write(dumps(rec) + "\n")
-            print(dumps({"id": rec["id"], "arm": arm_name, "passed": rec["passed"], "tokens": rec.get("tokens", 0)}), flush=True)
+            print(
+                dumps({
+                    "id": rec["id"],
+                    "arm": arm_name,
+                    "passed": rec["passed"],
+                    "status": rec["status"],
+                    "steps": rec.get("steps", 0),
+                    "tokens": rec.get("tokens", 0),
+                    "n_q": rec.get("n_questions", 0),
+                }),
+                flush=True,
+            )
+        return (arm_name, task["id"]), rec
+
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        futures = [pool.submit(run_one, j) for j in jobs]
+        for fut in as_completed(futures):
+            k, rec = fut.result()
+            results_map[k] = rec
+
+    by_arm: dict[str, list[dict]] = {
+        arm_name: [results_map[(arm_name, t["id"])] for t in tasks] for arm_name in args.arms
+    }
 
     summary: dict = {"split": args.split, "version": args.version, "arms": {}, "paired_comparisons": {}}
     for arm_name, recs in by_arm.items():
         n = len(recs)
         passed = sum(1 for r in recs if r["passed"])
+        exec_errs = sum(1 for r in recs if r["status"] == "execution_error")
+        exhausted = sum(1 for r in recs if r["status"] == "budget_exhausted")
         summary["arms"][arm_name] = {
             "tasks": n,
             "passed": passed,
             "accuracy": round(passed / n, 4) if n else None,
             "avg_tokens": round(sum(r.get("tokens", 0) for r in recs) / n, 1) if n else 0,
             "avg_steps": round(sum(r.get("steps", 0) for r in recs) / n, 2) if n else 0,
+            "budget_exhausted": exhausted,
+            "execution_errors": exec_errs,
             "overask_count": sum(1 for r in recs if r.get("overask_on_clear")),
+            "avg_questions": round(sum(r.get("n_questions", 0) for r in recs) / n, 2) if n else 0,
         }
 
     if len(args.arms) >= 2:
@@ -109,7 +143,7 @@ def main() -> None:
             summary["paired_comparisons"][f"{other_name}_vs_{base_name}"] = paired_bootstrap_ci(base_pass, other_pass)
 
     (args.output / "summary.json").write_text(dumps(summary) + "\n", encoding="utf-8")
-    print(dumps(summary))
+    print(dumps(summary), flush=True)
 
 
 if __name__ == "__main__":

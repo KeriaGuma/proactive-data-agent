@@ -34,12 +34,14 @@ def detect_unresolved_ambiguities(
     prior_clarifications: list[dict] | None = None,
 ) -> list[AmbiguitySignal]:
     """Identify genuinely unresolved business ambiguities without over-asking on clear prompts."""
-    resolved_terms = {c.get("term", "").strip() for c in (prior_clarifications or [])}
+    clar_list = prior_clarifications or []
+    resolved_terms = {c.get("term", "").strip() for c in clar_list}
     # If clear question explicitly specifies output columns (`返回...列`), treat metric/rank shape as clear
     has_explicit_schema = bool(re.search(r"返回\s*(?:(?:一|两|二|三|四|\d+)\s*列|列\s*[：:]|[`a-z_])", question, re.I))
     if has_explicit_schema:
         return []
 
+    combined_context = question + " " + " ".join(c.get("answer", "") for c in clar_list)
     signals: list[AmbiguitySignal] = []
     lower_q = question.lower()
     for entry in ambiguous_terms:
@@ -51,7 +53,7 @@ def detect_unresolved_ambiguities(
         if not matched:
             continue
         disambiguator = _SLOT_DISAMBIGUATORS.get(canonical)
-        if disambiguator and disambiguator.search(question):
+        if disambiguator and disambiguator.search(combined_context):
             continue
         signals.append(
             AmbiguitySignal(
