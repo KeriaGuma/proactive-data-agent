@@ -62,6 +62,7 @@ class Catalog:
         self.currency = self.spec.currency
         self.schema_graph: dict[str, Any] = self.data.get("schema_graph", {})
         self.rls_policies: dict[str, dict[str, str]] = self.schema_graph.get("rls_policies", {})
+        self.restricted_columns: dict[str, list[str]] = self.schema_graph.get("restricted_columns", {})
 
     def normalize(self, plan):
         updates = {}

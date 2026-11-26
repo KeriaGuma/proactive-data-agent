@@ -151,6 +151,7 @@ class ContextBundle:
     rules: list[dict[str, Any]]
     ambiguous_terms: list[dict[str, Any]]
     knowledge_chunks: list[dict[str, Any]] = field(default_factory=list)
+    few_shot_examples: list[dict[str, Any]] = field(default_factory=list)
     retrieval_trace: dict[str, Any] = field(default_factory=dict)
 
 
@@ -230,6 +231,27 @@ class HybridRetriever:
         self.chunk_ids = chunk_ids
         self.chunk_vecs = self.embedder.embed(chunk_texts) if chunk_texts else []
 
+        # 4. Build verified Few-shot feedback corpus (Badcase flywheel)
+        self.store = store
+        self.few_shots: dict[str, dict[str, Any]] = {}
+        self.few_shot_ids: list[str] = []
+        self.few_shot_bm25 = BM25Index([], [])
+        self.few_shot_vecs: list[list[float]] = []
+        if store is not None:
+            self.reload_few_shots(store)
+
+    def reload_few_shots(self, store: Store | None = None) -> int:
+        target = store or self.store
+        if target is None:
+            return 0
+        examples = target.list_feedback(status="approved", limit=500)
+        self.few_shots = {ex["id"]: ex for ex in examples}
+        self.few_shot_ids = [ex["id"] for ex in examples]
+        texts = [f"{ex['question']} {ex['note']} {ex['corrected_sql']}" for ex in examples]
+        self.few_shot_bm25 = BM25Index(self.few_shot_ids, texts)
+        self.few_shot_vecs = self.embedder.embed(texts) if texts else []
+        return len(self.few_shot_ids)
+
     def _hybrid_rank(
         self,
         query: str,
@@ -256,6 +278,7 @@ class HybridRetriever:
         top_tables: int = 5,
         top_metrics: int = 6,
         top_chunks: int = 3,
+        top_few_shots: int = 2,
     ) -> ContextBundle:
         q_vec = self.embedder.embed([query])[0]
 
@@ -267,6 +290,9 @@ class HybridRetriever:
         )
         c_fused, c_lex, c_vec = self._hybrid_rank(
             query, q_vec, self.chunk_bm25, self.chunk_ids, self.chunk_vecs, top_chunks
+        )
+        f_fused, _, _ = self._hybrid_rank(
+            query, q_vec, self.few_shot_bm25, self.few_shot_ids, self.few_shot_vecs, top_few_shots
         )
 
         # Ensure core tables implied by retrieved metric contracts are also included before FK closure
@@ -288,6 +314,16 @@ class HybridRetriever:
             }
             for cid, score in c_fused
         ]
+        selected_few_shots = [
+            {
+                "id": fid,
+                "question": self.few_shots[fid]["question"],
+                "corrected_sql": self.few_shots[fid]["corrected_sql"],
+                "note": self.few_shots[fid]["note"],
+                "score": round(score, 6),
+            }
+            for fid, score in f_fused
+        ]
 
         return ContextBundle(
             tables=[self.table_cards[t] for t in closed_tables if t in self.table_cards],
@@ -295,6 +331,7 @@ class HybridRetriever:
             rules=self.catalog.data.get("rules", []),
             ambiguous_terms=self.catalog.data.get("ambiguous_terms", []),
             knowledge_chunks=selected_chunks,
+            few_shot_examples=selected_few_shots,
             retrieval_trace={
                 "embedder": self.embedder.model_id,
                 "tables_lexical": t_lex,
@@ -302,5 +339,6 @@ class HybridRetriever:
                 "tables_fk_closed": closed_tables,
                 "metrics_fused": [mid for mid, _ in m_fused],
                 "chunks_fused": [cid for cid, _ in c_fused],
+                "few_shots_fused": [fid for fid, _ in f_fused],
             },
         )

@@ -8,7 +8,7 @@ import duckdb
 import pytest
 
 from chatbi.contracts import Plan, State, TenantScope
-from chatbi.engine.database import Database, SQLRejected
+from chatbi.engine.database import Database, SQLRejected, enforce_detail_limit
 from chatbi.engine.storage import Store
 from chatbi.guardrails.semantics import Catalog
 from chatbi.orchestration.tools import Tools
@@ -84,3 +84,33 @@ def test_deterministic_execution_cache_hits_and_invalidates_on_snapshot_change(s
     obs3 = tools.call(state, "execute_sql", {"plan": {"metric": "item_sales", "start": "2018-06-01", "end": "2018-08-01"}})
     assert obs3["cache_hit"] is False
     assert Decimal(str(obs3["preview"][0][0])) == Decimal("755.00")
+
+
+def test_column_rbac_and_detail_limit_guardrails(sample_warehouse: str):
+    cat = Catalog()
+    # Non-aggregated detail query automatically gets LIMIT injected; aggregate query stays untouched
+    bounded = enforce_detail_limit("SELECT order_id, order_status FROM orders", detail_limit=2)
+    assert "LIMIT 2" in bounded.upper()
+    agg_sql = enforce_detail_limit("SELECT COUNT(*) FROM orders", detail_limit=2)
+    assert "LIMIT" not in agg_sql.upper()
+
+    # Restricted tenant is blocked from reading restricted PII columns or SELECT * on protected tables
+    sp_db = Database(
+        sample_warehouse,
+        tenant_scope=TenantScope(principal="sp", department="sp", dimension="buyer_state", allowed_values=["SP"]),
+        rls_policies=cat.rls_policies,
+        restricted_columns=cat.restricted_columns,
+        detail_limit=2,
+    )
+    with pytest.raises(SQLRejected, match="column_rbac"):
+        sp_db.execute("SELECT customer_id, customer_zip_code_prefix FROM customers")
+    with pytest.raises(SQLRejected, match="column_rbac"):
+        sp_db.execute("SELECT * FROM customers")
+
+    # Allowed non-sensitive detail query succeeds and obeys detail_limit=2
+    tbl = sp_db.execute("SELECT order_id, order_status FROM orders")
+    assert len(tbl.rows) <= 2
+
+    # HQ unrestricted principal can still read full columns
+    hq_db = Database(sample_warehouse, tenant_scope=TenantScope(), restricted_columns=cat.restricted_columns)
+    assert len(hq_db.execute("SELECT customer_zip_code_prefix FROM customers").rows) == 4

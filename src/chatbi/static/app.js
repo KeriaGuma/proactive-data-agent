@@ -1,15 +1,80 @@
 (() => {
   let sessionId = "sess_" + Math.random().toString(36).slice(2, 10);
   let pendingClarificationId = null;
+  let lastQuestion = "";
+  let chartInstance = null;
 
   const principalSelect = document.getElementById("principalSelect");
   const modeSelect = document.getElementById("modeSelect");
   const timeline = document.getElementById("timeline");
   const traceList = document.getElementById("traceList");
+  const chartBox = document.getElementById("chartBox");
   const artifactView = document.getElementById("artifactView");
   const citationView = document.getElementById("citationView");
+  const feedbackBox = document.getElementById("feedbackBox");
+  const feedbackForm = document.getElementById("feedbackForm");
+  const fbSql = document.getElementById("fbSql");
+  const fbNote = document.getElementById("fbNote");
+  const fbStatus = document.getElementById("fbStatus");
   const chatForm = document.getElementById("chatForm");
   const messageInput = document.getElementById("messageInput");
+
+  function renderChart(columns, rows) {
+    if (!columns || columns.length < 2 || !rows || rows.length < 2) {
+      chartBox.textContent = "单值结果无需图表，包含维度与数值列时自动渲染";
+      return;
+    }
+    const labels = rows.slice(0, 12).map((r) => String(r[0] ?? "NULL"));
+    const values = rows.slice(0, 12).map((r) => Number(r[1]));
+    if (values.some((v) => Number.isNaN(v))) {
+      chartBox.textContent = "非数值序列，暂不渲染图表";
+      return;
+    }
+    const isTime = /month|date|day|quarter|year/i.test(columns[0]);
+    if (window.echarts) {
+      chartBox.innerHTML = "";
+      chartBox.style.height = "220px";
+      chartInstance = window.echarts.init(chartBox);
+      chartInstance.setOption({
+        backgroundColor: "transparent",
+        tooltip: { trigger: "axis" },
+        grid: { left: 55, right: 16, top: 20, bottom: 32 },
+        xAxis: { type: "category", data: labels, axisLabel: { color: "#94a3b8", fontSize: 10 } },
+        yAxis: { type: "value", axisLabel: { color: "#94a3b8", fontSize: 10 }, splitLine: { lineStyle: { color: "#334155" } } },
+        series: [{ name: columns[1], type: isTime ? "line" : "bar", smooth: isTime, data: values, itemStyle: { color: "#38bdf8" } }],
+      });
+    } else {
+      // Offline zero-dependency SVG fallback
+      const maxVal = Math.max(...values.map(Math.abs), 1);
+      const bars = labels
+        .map((lbl, i) => {
+          const pct = Math.round((Math.abs(values[i]) / maxVal) * 100);
+          return `<div style="display:flex;align-items:center;gap:8px;margin:3px 0"><span style="width:72px;overflow:hidden;text-overflow:ellipsis">${lbl}</span><div style="flex:1;background:#0b1120;height:12px;border-radius:3px"><div style="width:${pct}%;background:#38bdf8;height:100%;border-radius:3px"></div></div><span style="width:70px;text-align:right">${values[i]}</span></div>`;
+        })
+        .join("");
+      chartBox.innerHTML = `<div style="width:100%">${bars}</div>`;
+    }
+  }
+
+  feedbackForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    fbStatus.textContent = "提交中...";
+    const resp = await fetch("/api/v1/feedback", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Tenant-Principal": principalSelect.value || "hq_analyst",
+      },
+      body: JSON.stringify({ question: lastQuestion || "manual", corrected_sql: fbSql.value, note: fbNote.value }),
+    });
+    const res = await resp.json();
+    if (resp.ok) {
+      fbStatus.textContent = `已入库回流 Hybrid RAG（当前 Few-shot 样本库共 ${res.few_shot_corpus_size} 条）`;
+      fbNote.value = "";
+    } else {
+      fbStatus.textContent = `提交失败: ${res.detail || resp.status}`;
+    }
+  });
 
   async function initCatalog() {
     const res = await fetch("/api/v1/catalog");
@@ -72,6 +137,7 @@
     e.preventDefault();
     const message = messageInput.value.trim();
     if (!message) return;
+    lastQuestion = message;
     messageInput.value = "";
     traceList.innerHTML = "";
     appendMessage("user", message);
@@ -138,8 +204,12 @@
             artifactView.innerHTML = `<pre class="sql-box">${JSON.stringify(ov, null, 2)}</pre>`;
           } else {
             appendMessage("agent", `<strong>查询完成</strong> · 共 ${d.row_count} 行（缓存命中 ${d.cache_hits || 0} 次）`);
+            renderChart(d.columns, d.preview);
             artifactView.innerHTML =
               renderTable(d.columns, d.preview) + (d.sql ? `<pre class="sql-box">${d.sql}</pre>` : "");
+            feedbackBox.style.display = "block";
+            fbSql.value = d.sql || "";
+            fbStatus.textContent = "";
           }
         } else if (evName === "error") {
           appendMessage("agent", `<span style="color:#f87171">${d.error}</span>`);

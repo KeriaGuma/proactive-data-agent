@@ -16,7 +16,7 @@ from chatbi.api.auth import PrincipalRegistry
 from chatbi.context.embeddings import Embedder, HTTPEmbedder
 from chatbi.context.hybrid_rag import HybridRetriever
 from chatbi.contracts import AnalysisGoal, Plan, StreamEvent, Strict, uid
-from chatbi.engine.database import Database
+from chatbi.engine.database import Database, SQLRejected, readonly_sql
 from chatbi.engine.storage import Store, dumps
 from chatbi.guardrails.semantics import ASSETS_ROOT, Catalog
 from chatbi.models import HTTPModel, Model
@@ -38,6 +38,12 @@ class ChatStreamRequest(Strict):
 class CompiledPlanRequest(Strict):
     session_id: str = Field(default_factory=lambda: uid("sess"), min_length=1, max_length=100)
     plan: Plan
+
+
+class FeedbackRequest(Strict):
+    question: str = Field(min_length=1, max_length=2000)
+    corrected_sql: str = Field(min_length=1, max_length=8000)
+    note: str = Field(default="", max_length=1000)
 
 
 def _enterprise_model_from_env() -> Model:
@@ -108,6 +114,7 @@ def create_app(
                 "tables": len(retriever.table_ids),
                 "metrics": len(retriever.metric_ids),
                 "knowledge_chunks": len(retriever.chunk_ids),
+                "few_shots": len(retriever.few_shot_ids),
                 "embedder": retriever.embedder.model_id,
             },
         }
@@ -133,7 +140,7 @@ def create_app(
     ):
         principal = resolve_principal(x_tenant_principal)
         sid = scoped_session_id(principal.username, req.session_id)
-        db = Database(db_loc, tenant_scope=principal.scope, rls_policies=cat.rls_policies)
+        db = Database(db_loc, tenant_scope=principal.scope, rls_policies=cat.rls_policies, restricted_columns=cat.restricted_columns)
         tools = Tools(db, cat, store, knowledge_dir=k_dir, retriever=retriever)
         from chatbi.contracts import State
         state = store.load(sid) or State(session_id=sid, question=f"plan:{req.plan.metric}")
@@ -161,7 +168,7 @@ def create_app(
         def worker() -> None:
             try:
                 model = llm_factory()
-                db = Database(db_loc, tenant_scope=principal.scope, rls_policies=cat.rls_policies)
+                db = Database(db_loc, tenant_scope=principal.scope, rls_policies=cat.rls_policies, restricted_columns=cat.restricted_columns)
                 tools = Tools(db, cat, store, knowledge_dir=k_dir, retriever=retriever, on_event=push_event)
                 orchestrator = AdaptiveOrchestrator(model, tools, store, on_event=push_event)
                 orchestrator.handle(
@@ -225,5 +232,29 @@ def create_app(
                 "cache_hit": item.get("cache_hit", False),
             }
         return item
+
+    @app.post("/api/v1/feedback")
+    def submit_feedback(
+        req: FeedbackRequest,
+        x_tenant_principal: str | None = Header(default="hq_analyst"),
+    ):
+        principal = resolve_principal(x_tenant_principal)
+        try:
+            readonly_sql(req.corrected_sql, cat.tables, "duckdb")
+        except SQLRejected as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid corrected_sql: {exc}") from exc
+        record = store.add_feedback(
+            question=req.question,
+            corrected_sql=req.corrected_sql,
+            note=req.note,
+            principal=principal.username,
+            status="approved",
+        )
+        indexed = retriever.reload_few_shots(store)
+        return {"feedback": record, "few_shot_corpus_size": indexed}
+
+    @app.get("/api/v1/feedback")
+    def list_feedback():
+        return {"examples": store.list_feedback(status="approved", limit=100)}
 
     return app

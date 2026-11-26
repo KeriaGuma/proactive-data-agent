@@ -222,6 +222,10 @@ class Runtime:
                     {"chunk_id": c["chunk_id"], "heading": c["heading"], "lines": c["lines"], "content": c["content"]}
                     for c in bundle.knowledge_chunks
                 ],
+                "verified_few_shots": [
+                    {"id": f["id"], "question": f["question"], "corrected_sql": f["corrected_sql"], "note": f["note"]}
+                    for f in bundle.few_shot_examples
+                ],
             }
             if self.tools.cross_requested(state):
                 payload["registered_sources"] = self.tools.source_registry().index()

@@ -94,8 +94,50 @@ def inject_tenant_rls(
     return rewritten.sql(dialect=dialect)
 
 
+def enforce_column_rbac(
+    sql: str,
+    scope: TenantScope | None,
+    restricted_columns: dict[str, list[str]] | None,
+    dialect: str = "duckdb",
+) -> str:
+    """Block sensitive PII/free-text columns and SELECT * on restricted tables for non-global tenants."""
+    if scope is None or scope.unrestricted or not restricted_columns:
+        return sql
+    tree = sqlglot.parse_one(sql, read=dialect)
+    restricted_all = {col.lower() for cols in restricted_columns.values() for col in cols}
+    referenced_tables = {t.name.lower() for t in tree.find_all(exp.Table)}
+    protected_tables = {t.lower() for t in restricted_columns}
+    if referenced_tables & protected_tables:
+        for star in tree.find_all(exp.Star):
+            parent_select = star.find_ancestor(exp.Select)
+            if parent_select and not isinstance(star.parent, exp.Count):
+                raise SQLRejected("column_rbac: 受限角色禁止对含敏感字段的表执行 SELECT *，请显式列出授权字段")
+    for col in tree.find_all(exp.Column):
+        if col.name.lower() in restricted_all:
+            raise SQLRejected(f"column_rbac: 当前角色无权访问敏感列 {col.name}")
+    return sql
+
+
+def enforce_detail_limit(sql: str, detail_limit: int | None = 1000, dialect: str = "duckdb") -> str:
+    """Automatically append LIMIT to unaggregated detail queries to prevent accidental full-table dumps."""
+    if not detail_limit or detail_limit <= 0:
+        return sql
+    tree = sqlglot.parse_one(sql, read=dialect)
+    if not isinstance(tree, exp.Select):
+        return sql
+    if tree.args.get("limit") is not None or tree.args.get("group") is not None:
+        return sql
+    has_outer_agg = any(
+        list(proj.find_all(exp.AggFunc))
+        for proj in tree.selects
+    )
+    if has_outer_agg:
+        return sql
+    return tree.limit(detail_limit).sql(dialect=dialect)
+
+
 class Database:
-    """Read-only DuckDB / PostgreSQL execution engine with timeout interruption and optional tenant RLS."""
+    """Read-only DuckDB / PostgreSQL execution engine with timeout interruption, AST RLS, and column RBAC."""
 
     def __init__(
         self,
@@ -104,22 +146,33 @@ class Database:
         max_rows: int = 100_000,
         tenant_scope: TenantScope | None = None,
         rls_policies: dict[str, dict[str, str]] | None = None,
+        restricted_columns: dict[str, list[str]] | None = None,
+        detail_limit: int | None = 1000,
     ):
         self.location = location
         self.timeout = timeout
         self.max_rows = max_rows
         self.tenant_scope = tenant_scope or TenantScope()
         self.rls_policies = rls_policies or {}
+        self.restricted_columns = restricted_columns or {}
+        self.detail_limit = detail_limit
         self.postgres = location.startswith(("postgresql://", "postgres://"))
         self.dialect = "postgres" if self.postgres else "duckdb"
 
-    def with_scope(self, scope: TenantScope, rls_policies: dict[str, dict[str, str]] | None = None) -> Database:
+    def with_scope(
+        self,
+        scope: TenantScope,
+        rls_policies: dict[str, dict[str, str]] | None = None,
+        restricted_columns: dict[str, list[str]] | None = None,
+    ) -> Database:
         return Database(
             self.location,
             timeout=self.timeout,
             max_rows=self.max_rows,
             tenant_scope=scope,
             rls_policies=rls_policies if rls_policies is not None else self.rls_policies,
+            restricted_columns=restricted_columns if restricted_columns is not None else self.restricted_columns,
+            detail_limit=self.detail_limit,
         )
 
     def identity(self) -> str | None:
@@ -175,7 +228,9 @@ class Database:
     def execute(self, sql: str) -> Table:
         known = {r["table"] for r in self.schema()}
         readonly_sql(sql, known, self.dialect)
-        effective_sql = inject_tenant_rls(sql, self.tenant_scope, self.rls_policies, self.dialect)
+        enforce_column_rbac(sql, self.tenant_scope, self.restricted_columns, self.dialect)
+        bounded_sql = enforce_detail_limit(sql, self.detail_limit, self.dialect)
+        effective_sql = inject_tenant_rls(bounded_sql, self.tenant_scope, self.rls_policies, self.dialect)
         with self.connect() as c:
             timer = None if self.postgres else threading.Timer(self.timeout, c.interrupt)
             if timer:

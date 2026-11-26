@@ -76,6 +76,16 @@ class Store:
                     payload TEXT NOT NULL,
                     created REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS feedback_examples(
+                    id TEXT PRIMARY KEY,
+                    question TEXT NOT NULL,
+                    corrected_sql TEXT NOT NULL,
+                    note TEXT NOT NULL,
+                    principal TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_feedback_status ON feedback_examples(status, created);
                 """
             )
 
@@ -146,3 +156,57 @@ class Store:
                 (session_id, after_id),
             ).fetchall()
         return [{"event_id": r[0], "run_id": r[1], **json.loads(r[2])} for r in rows]
+
+    def add_feedback(
+        self,
+        *,
+        question: str,
+        corrected_sql: str,
+        note: str = "",
+        principal: str = "local_analyst",
+        status: str = "approved",
+    ) -> dict:
+        fid = uid("fb")
+        now = time.time()
+        with self.connect() as c:
+            c.execute(
+                "INSERT INTO feedback_examples(id, question, corrected_sql, note, principal, status, created) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (fid, question.strip(), corrected_sql.strip(), note.strip(), principal, status, now),
+            )
+        return {
+            "id": fid,
+            "question": question.strip(),
+            "corrected_sql": corrected_sql.strip(),
+            "note": note.strip(),
+            "principal": principal,
+            "status": status,
+            "created": now,
+        }
+
+    def list_feedback(self, status: str | None = "approved", limit: int = 100) -> list[dict]:
+        with self.connect() as c:
+            if status:
+                rows = c.execute(
+                    "SELECT id, question, corrected_sql, note, principal, status, created "
+                    "FROM feedback_examples WHERE status=? ORDER BY created DESC LIMIT ?",
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT id, question, corrected_sql, note, principal, status, created "
+                    "FROM feedback_examples ORDER BY created DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [
+            {
+                "id": r[0],
+                "question": r[1],
+                "corrected_sql": r[2],
+                "note": r[3],
+                "principal": r[4],
+                "status": r[5],
+                "created": r[6],
+            }
+            for r in rows
+        ]

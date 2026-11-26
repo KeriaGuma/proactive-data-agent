@@ -666,3 +666,7 @@ schema_graph:
       order_items: "SELECT i.* FROM order_items i WHERE EXISTS (SELECT 1 FROM orders o JOIN customers c ON c.customer_id = o.customer_id WHERE o.order_id = i.order_id AND c.customer_state IN ({values}))"
       order_payments: "SELECT p.* FROM order_payments p WHERE EXISTS (SELECT 1 FROM orders o JOIN customers c ON c.customer_id = o.customer_id WHERE o.order_id = p.order_id AND c.customer_state IN ({values}))"
       order_reviews: "SELECT r.* FROM order_reviews r WHERE EXISTS (SELECT 1 FROM orders o JOIN customers c ON c.customer_id = o.customer_id WHERE o.order_id = r.order_id AND c.customer_state IN ({values}))"
+  restricted_columns:
+    customers: [customer_zip_code_prefix, customer_city]
+    sellers: [seller_zip_code_prefix, seller_city]
+    order_reviews: [review_comment_title, review_comment_message]

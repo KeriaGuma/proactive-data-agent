@@ -74,3 +74,47 @@ def test_sse_stream_and_tenant_rls_isolation(sample_warehouse: str, tmp_path: Pa
         headers={"X-Tenant-Principal": "southeast_lead"},
     )
     assert denied_art.status_code == 404
+
+
+def test_badcase_feedback_flywheel_updates_hybrid_rag(sample_warehouse: str, tmp_path: Path):
+    def make_model():
+        return ScriptedModel(
+            [
+                ("execute_sql", {"plan": {"metric": "paid_amount", "start": "2018-06-01", "end": "2018-07-01"}}),
+                ("finalize_analysis", {"artifact": "$last"}),
+            ]
+        )
+
+    app = create_app(
+        database_path=sample_warehouse,
+        state_db_path=str(tmp_path / "fb.sqlite"),
+        model_factory=make_model,
+    )
+    client = TestClient(app)
+
+    # Reject write SQL injected into feedback endpoint
+    bad_fb = client.post(
+        "/api/v1/feedback",
+        json={"question": "坏SQL", "corrected_sql": "DROP TABLE orders", "note": "bad"},
+    )
+    assert bad_fb.status_code == 400
+
+    # Submit valid corrected SQL into Badcase flywheel
+    good_sql = "SELECT SUM(p.payment_value) AS cash_paid FROM order_payments p JOIN orders o USING (order_id) WHERE p.payment_type <> 'voucher'"
+    ok_fb = client.post(
+        "/api/v1/feedback",
+        json={"question": "剔除代金券后的现金实付金额是多少？", "corrected_sql": good_sql, "note": "排除 voucher 支付方式"},
+    )
+    assert ok_fb.status_code == 200
+    assert ok_fb.json()["few_shot_corpus_size"] == 1
+
+    # Health & subsequent SSE stream immediately reflect the newly indexed Few-shot example!
+    assert client.get("/api/v1/health").json()["hybrid_rag_corpus"]["few_shots"] == 1
+    with client.stream(
+        "POST",
+        "/api/v1/chat/stream",
+        json={"session_id": "fb_check", "message": "剔除代金券后的现金实付金额是多少？"},
+    ) as resp:
+        body = "".join(resp.iter_text())
+    assert "few_shots_fused" in body
+    assert ok_fb.json()["feedback"]["id"] in body

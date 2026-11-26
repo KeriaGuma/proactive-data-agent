@@ -48,8 +48,21 @@
         <ul id="traceList" class="trace-list"></ul>
       </div>
       <div class="card">
+        <h4>可视化图表 (Auto Chart)</h4>
+        <div id="chartBox" class="chart-box">查询包含维度与数值列时自动渲染图表</div>
+      </div>
+      <div class="card">
         <h4>交付结果与 SQL 护栏凭证</h4>
         <div id="artifactView" class="artifact-view">暂无产物</div>
+        <details id="feedbackBox" class="feedback-box" style="display:none">
+          <summary>👎 纠错并沉淀为 Few-shot 样本（Badcase 飞轮）</summary>
+          <form id="feedbackForm" class="feedback-form">
+            <textarea id="fbSql" rows="3" placeholder="修正后的标准只读 SQL..." required></textarea>
+            <input id="fbNote" type="text" placeholder="口径纠错说明（如：剔除代金券支付）" />
+            <button type="submit" class="btn-secondary">回流至 Hybrid RAG 样本库</button>
+            <span id="fbStatus" class="fb-status"></span>
+          </form>
+        </details>
       </div>
       <div class="card">
         <h4>Hybrid RAG 知识溯源引用</h4>
@@ -58,6 +71,7 @@
     </aside>
   </main>
 
+  <script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

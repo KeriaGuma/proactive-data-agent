@@ -171,8 +171,12 @@ class Tools:
             raise ValueError("未知语义模式")
         if policy not in {"legacy", "efficient", "planned"}:
             raise ValueError("未知执行策略")
-        # Automatically attach catalog RLS policies when tenant scope is restricted
-        self.db = db.with_scope(db.tenant_scope, catalog.rls_policies) if not db.rls_policies else db
+        # Automatically attach catalog RLS & column RBAC policies when tenant scope is restricted
+        self.db = (
+            db.with_scope(db.tenant_scope, catalog.rls_policies, catalog.restricted_columns)
+            if (not db.rls_policies or not db.restricted_columns)
+            else db
+        )
         self.catalog = catalog
         self.store = store
         self.knowledge_dir = knowledge_dir
