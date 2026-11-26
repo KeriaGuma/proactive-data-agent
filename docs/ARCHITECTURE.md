@@ -20,7 +20,8 @@
 - **消除 Chasm Trap 乘法放大（`sql_ast.py`）**：解析完整语法树（含嵌套 CTE 与子查询），识别同一 `SELECT` 作用域是否直接连接了 $\ge 2$ 张未按父实体主键预聚合的 `1:N` 事实表（如 `order_items` 与 `order_payments`），若存在 `SUM`/`AVG`/`COUNT` 聚合则在查库前直接拦截并返回修复指引。
 - **分析产物与交付契约解耦（`output.py`）**：对失败案例的反事实审计表明，超过一半的早期错误并非数值算错，而是附加了辅助列、列别名不匹配或在 `LIMIT` 截断子集上重排。`OutputPlan` 在查询前锁定用户列名、排序与 Top N，在完整 Artifact 上做确定性投影与截断安全校验。
 
-## 4. 零拷贝 AST 行级权限隔离（RLS）与确定性缓存
+## 4. 零拷贝 AST 行/列权限隔离（RLS + Column RBAC）、确定性缓存与技能飞轮
 
-- **AST 级 RLS 注入（`inject_tenant_rls`）**：无需按部门物理复制多份 `.duckdb` 数据库文件。执行层基于 `sqlglot` 将受保护基表重写为带租户过滤谓词的隔离 CTE 视图，单一只读数仓文件即可安全服务多角色并发查询，且可平滑演进至 PostgreSQL 原生 `CREATE POLICY` RLS。
+- **AST 级行/列权限与明细熔断（`database.py`）**：无需按部门物理复制多份 `.duckdb` 数据库文件。执行层基于 `sqlglot` 将受保护基表重写为带租户过滤谓词的隔离 CTE 视图（`inject_tenant_rls`），在语法树层拦截受限角色对 `restricted_columns`（邮编/城市/评论正文等）的访问与 `SELECT *`（`enforce_column_rbac`），并为无聚合明细查询自动注入 `LIMIT 1000`（`enforce_detail_limit`）。
 - **执行层确定性 Memoization（`ExecutionCache`）**：早期实验表明让 LLM 手动传参申请缓存复用的主动命中率为 0%。现将缓存下沉至工具执行层，按 `(normalized_plan_or_ast, semantic_hash, data_identity, tenant_scope)` 自动哈希命中，底层快照或权限变更时自动失效。
+- **可执行分析技能固化（`skills.py`）与 Badcase Few-shot 飞轮（`hybrid_rag.py`）**：用户可将已验证的问数或二阶归因会话一键抽取为参数化 Skill 蓝图，后续切换时间窗时 **0 次大模型调用** 确定性重放并实时执行调用者权限校验；同时支持在前端结果卡片提交纠错 SQL，经 `readonly_sql` 校验后实时索引进 Hybrid RAG Few-shot 样本库，持续提升长尾查询准确率。

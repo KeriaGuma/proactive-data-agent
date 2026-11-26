@@ -5,8 +5,9 @@
 本项目围绕 AI Agent 应用工程中的四个核心问题构建并完成保留测试集实测验证：
 1. **固定流程 vs 自主循环的准确率-成本边界**：手写单步可控 Agent Harness（支持与 LangGraph 状态机等价对照），通过自适应路由器协同 **确定性指标/跨期编译（Fast Path）** 与 **假设驱动正交下钻归因（Deep Investigation Loop）**。
 2. **动态上下文与非结构化口径混合检索（Hybrid RAG）**：采用 **Okapi BM25 + Dense Embedding + RRF（倒数秩融合）+ 外键图最短路径闭包（FK Graph Closure）**，动态召回表结构、指标契约与 Markdown 经营手册行级证据，在单轮问数上降低 **27%~33% Token 消耗**。
-3. **防幻觉 SQL 静态护栏与交付契约解耦**：基于 `sqlglot` 语法树与声明式实体粒度元数据，在执行前拦截 **跨 CTE/子查询的 1:N 多事实表连接乘法放大（Chasm Trap）**、必选状态过滤缺失及 Top-N 截断二次重排；结果表存储于 SQLite WAL Artifact 库，向模型仅暴露轻量引用与预览。
-4. **严格防泄漏的评测驱动开发（Eval-Driven Engineering）**：产品代码（`src/chatbi`）与评测进程（`src/chatbi_eval`）物理隔离，完成 **612 个真实模型评测案例**（覆盖封存保留测试集 `test.jsonl` 与 D6 三组归因消融实验）。
+3. **防幻觉 SQL 静态护栏与行列权限隔离**：基于 `sqlglot` 语法树与声明式实体粒度元数据，在执行前拦截 **跨 CTE/子查询的 1:N 多事实表连接乘法放大（Chasm Trap）**、必选状态过滤缺失、敏感 PII 列越权访问（Column RBAC）与 Top-N 截断二次重排，并为非聚合明细自由 SQL 自动注入 `LIMIT 1000`；大结果表存储于 SQLite WAL Artifact 库，向模型仅暴露轻量引用与预览。
+4. **可执行技能沉淀与 Badcase 在线飞轮**：支持将验证通过的问数或二阶归因路径一键固化为 **Executable Skill / SOP**（后续按新日期 **0 次模型调用** 确定性重放，实时套用调用者 AST 行/列权限），并支持前端结果卡片点踩纠错后实时回流至 Hybrid RAG Few-shot 样本库与自动 ECharts 图表渲染。
+5. **严格防泄漏的评测驱动开发（Eval-Driven Engineering）**：产品代码（`src/chatbi`）与评测进程（`src/chatbi_eval`）物理隔离，基于 9 表 / 41.5 万行核心交易事实表（全库 155 万行）的公开电商数仓构建 126 道独立任务（含 46 道封存保留题），完成 **612 次真实模型消融评测**。
 
 ---
 

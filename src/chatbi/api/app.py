@@ -21,6 +21,7 @@ from chatbi.engine.storage import Store, dumps
 from chatbi.guardrails.semantics import ASSETS_ROOT, Catalog
 from chatbi.models import HTTPModel, Model
 from chatbi.orchestration.router import AdaptiveOrchestrator
+from chatbi.orchestration.skills import SkillRunParams, execute_skill, extract_skill_from_session
 from chatbi.orchestration.tools import Tools
 
 STATIC_DIR = Path(__file__).resolve().parents[1] / "static"
@@ -44,6 +45,12 @@ class FeedbackRequest(Strict):
     question: str = Field(min_length=1, max_length=2000)
     corrected_sql: str = Field(min_length=1, max_length=8000)
     note: str = Field(default="", max_length=1000)
+
+
+class SaveSkillRequest(Strict):
+    session_id: str = Field(min_length=1, max_length=100)
+    name: str = Field(min_length=1, max_length=80)
+    description: str = Field(default="", max_length=300)
 
 
 def _enterprise_model_from_env() -> Model:
@@ -256,5 +263,45 @@ def create_app(
     @app.get("/api/v1/feedback")
     def list_feedback():
         return {"examples": store.list_feedback(status="approved", limit=100)}
+
+    @app.post("/api/v1/skills")
+    def create_skill(
+        req: SaveSkillRequest,
+        x_tenant_principal: str | None = Header(default="hq_analyst"),
+    ):
+        principal = resolve_principal(x_tenant_principal)
+        sid = scoped_session_id(principal.username, req.session_id)
+        try:
+            skill = extract_skill_from_session(
+                store,
+                sid,
+                name=req.name,
+                description=req.description,
+                owner=principal.username,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"skill": skill}
+
+    @app.get("/api/v1/skills")
+    def get_skills():
+        return {"skills": store.list_skills(limit=50)}
+
+    @app.post("/api/v1/skills/{skill_id}/run")
+    def run_saved_skill(
+        skill_id: str,
+        params: SkillRunParams | None = None,
+        x_tenant_principal: str | None = Header(default="hq_analyst"),
+    ):
+        principal = resolve_principal(x_tenant_principal)
+        skill = store.get_skill(skill_id)
+        if not skill:
+            raise HTTPException(status_code=404, detail=f"Skill not found: {skill_id}")
+        db = Database(db_loc, tenant_scope=principal.scope, rls_policies=cat.rls_policies, restricted_columns=cat.restricted_columns)
+        tools = Tools(db, cat, store, knowledge_dir=k_dir, retriever=retriever)
+        try:
+            return execute_skill(skill, params or SkillRunParams(), tools, store)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return app

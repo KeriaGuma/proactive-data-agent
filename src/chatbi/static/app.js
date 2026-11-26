@@ -16,8 +16,73 @@
   const fbSql = document.getElementById("fbSql");
   const fbNote = document.getElementById("fbNote");
   const fbStatus = document.getElementById("fbStatus");
+  const skillSaveRow = document.getElementById("skillSaveRow");
+  const skillNameInput = document.getElementById("skillNameInput");
+  const saveSkillBtn = document.getElementById("saveSkillBtn");
+  const skillSaveStatus = document.getElementById("skillSaveStatus");
+  const skillList = document.getElementById("skillList");
   const chatForm = document.getElementById("chatForm");
   const messageInput = document.getElementById("messageInput");
+
+  async function refreshSkills() {
+    const res = await fetch("/api/v1/skills");
+    const data = await res.json();
+    const skills = data.skills || [];
+    if (!skills.length) {
+      skillList.textContent = "暂无已保存技能（完成一次问数或归因后可点击上方固化）";
+      return;
+    }
+    skillList.innerHTML = skills
+      .map(
+        (s) =>
+          `<div class="skill-item"><div><strong>${s.name}</strong> <span style="color:#38bdf8">[${s.kind}]</span></div><button type="button" class="btn-secondary" data-skill-id="${s.id}">▶ 零模型重跑</button></div>`
+      )
+      .join("");
+    skillList.querySelectorAll("button[data-skill-id]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const sid = btn.getAttribute("data-skill-id");
+        appendTrace("SKILL_REPLAY", `Running ${sid} (0 LLM calls, live RLS=${principalSelect.value})`);
+        const r = await fetch(`/api/v1/skills/${sid}/run`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Tenant-Principal": principalSelect.value || "hq_analyst" },
+          body: JSON.stringify({}),
+        });
+        const out = await r.json();
+        if (!r.ok) {
+          appendMessage("agent", `<span style="color:#f87171">${out.detail || r.status}</span>`);
+          return;
+        }
+        const resObj = out.result || {};
+        if (out.kind === "investigation_sop") {
+          appendMessage("agent", `<strong>Skill《${out.skill_name}》重放完成</strong>（0 次模型调用，缓存命中 ${out.cache_hits} 次）`);
+          artifactView.innerHTML = `<pre class="sql-box">${JSON.stringify(resObj.report.overview, null, 2)}</pre>`;
+        } else {
+          appendMessage("agent", `<strong>Skill《${out.skill_name}》重放完成</strong> · ${resObj.row_count} 行（0 次模型调用，缓存命中 ${out.cache_hits} 次）`);
+          renderChart(resObj.columns, resObj.preview);
+          artifactView.innerHTML = renderTable(resObj.columns, resObj.preview) + (resObj.sql ? `<pre class="sql-box">${resObj.sql}</pre>` : "");
+        }
+      });
+    });
+  }
+
+  saveSkillBtn.addEventListener("click", async () => {
+    const name = skillNameInput.value.trim();
+    if (!name) return;
+    skillSaveStatus.textContent = "保存中...";
+    const r = await fetch("/api/v1/skills", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Tenant-Principal": principalSelect.value || "hq_analyst" },
+      body: JSON.stringify({ session_id: sessionId, name, description: lastQuestion }),
+    });
+    const out = await r.json();
+    if (r.ok) {
+      skillSaveStatus.textContent = `已固化 [${out.skill.kind}]`;
+      skillNameInput.value = "";
+      refreshSkills();
+    } else {
+      skillSaveStatus.textContent = `失败: ${out.detail || r.status}`;
+    }
+  });
 
   function renderChart(columns, rows) {
     if (!columns || columns.length < 2 || !rows || rows.length < 2) {
@@ -202,11 +267,15 @@
               `<strong>异动调查完成</strong> · 数据库查询 ${d.report.database_executions} 次 · 拆解维度 ${(d.report.dimension_breakdowns || []).length} 个 · 假设检验 ${(d.report.hypotheses || []).length} 项`
             );
             artifactView.innerHTML = `<pre class="sql-box">${JSON.stringify(ov, null, 2)}</pre>`;
+            skillSaveRow.style.display = "flex";
+            skillSaveStatus.textContent = "";
           } else {
             appendMessage("agent", `<strong>查询完成</strong> · 共 ${d.row_count} 行（缓存命中 ${d.cache_hits || 0} 次）`);
             renderChart(d.columns, d.preview);
             artifactView.innerHTML =
               renderTable(d.columns, d.preview) + (d.sql ? `<pre class="sql-box">${d.sql}</pre>` : "");
+            skillSaveRow.style.display = "flex";
+            skillSaveStatus.textContent = "";
             feedbackBox.style.display = "block";
             fbSql.value = d.sql || "";
             fbStatus.textContent = "";
@@ -219,4 +288,5 @@
   });
 
   initCatalog();
+  refreshSkills();
 })();

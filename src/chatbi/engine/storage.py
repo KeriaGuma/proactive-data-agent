@@ -86,6 +86,16 @@ class Store:
                     created REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_feedback_status ON feedback_examples(status, created);
+                CREATE TABLE IF NOT EXISTS analytical_skills(
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    blueprint TEXT NOT NULL,
+                    owner TEXT NOT NULL,
+                    created REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_skills_created ON analytical_skills(created DESC);
                 """
             )
 
@@ -206,6 +216,61 @@ class Store:
                 "note": r[3],
                 "principal": r[4],
                 "status": r[5],
+                "created": r[6],
+            }
+            for r in rows
+        ]
+
+    def save_skill(self, *, skill_id: str, name: str, description: str, kind: str, blueprint: dict, owner: str) -> dict:
+        now = time.time()
+        with self.connect() as c:
+            c.execute(
+                "INSERT INTO analytical_skills(id, name, description, kind, blueprint, owner, created) VALUES(?,?,?,?,?,?,?)",
+                (skill_id, name.strip(), description.strip(), kind, dumps(blueprint), owner, now),
+            )
+        return {
+            "id": skill_id,
+            "name": name.strip(),
+            "description": description.strip(),
+            "kind": kind,
+            "blueprint": blueprint,
+            "owner": owner,
+            "created": now,
+        }
+
+    def get_skill(self, skill_id: str) -> dict | None:
+        with self.connect() as c:
+            row = c.execute(
+                "SELECT id, name, description, kind, blueprint, owner, created FROM analytical_skills WHERE id=?",
+                (skill_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "id": row[0],
+            "name": row[1],
+            "description": row[2],
+            "kind": row[3],
+            "blueprint": json.loads(row[4]),
+            "owner": row[5],
+            "created": row[6],
+        }
+
+    def list_skills(self, limit: int = 50) -> list[dict]:
+        with self.connect() as c:
+            rows = c.execute(
+                "SELECT id, name, description, kind, blueprint, owner, created "
+                "FROM analytical_skills ORDER BY created DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "id": r[0],
+                "name": r[1],
+                "description": r[2],
+                "kind": r[3],
+                "blueprint": json.loads(r[4]),
+                "owner": r[5],
                 "created": r[6],
             }
             for r in rows

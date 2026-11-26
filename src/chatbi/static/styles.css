@@ -42,3 +42,7 @@ pre.sql-box { background: #0b1120; padding: 8px; border-radius: 6px; margin-top:
 .feedback-form { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
 .feedback-form textarea { background: #0b1120; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px; font-family: ui-monospace, monospace; font-size: 11px; }
 .fb-status { font-size: 11px; color: var(--ok); }
+.skill-save-row { display: flex; gap: 6px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+.skill-save-row input { flex: 1; min-width: 140px; font-size: 12px; padding: 5px 8px; }
+.skill-list { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted); }
+.skill-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 8px; background: #0b1120; border-radius: 6px; border: 1px solid var(--border); }

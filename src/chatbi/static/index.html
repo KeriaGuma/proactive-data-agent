@@ -54,6 +54,11 @@
       <div class="card">
         <h4>交付结果与 SQL 护栏凭证</h4>
         <div id="artifactView" class="artifact-view">暂无产物</div>
+        <div id="skillSaveRow" class="skill-save-row" style="display:none">
+          <input id="skillNameInput" type="text" placeholder="输入技能名（如：月度GMV异动复盘SOP）" />
+          <button id="saveSkillBtn" type="button" class="btn-secondary">⭐ 固化为 Skill</button>
+          <span id="skillSaveStatus" class="fb-status"></span>
+        </div>
         <details id="feedbackBox" class="feedback-box" style="display:none">
           <summary>👎 纠错并沉淀为 Few-shot 样本（Badcase 飞轮）</summary>
           <form id="feedbackForm" class="feedback-form">
@@ -63,6 +68,10 @@
             <span id="fbStatus" class="fb-status"></span>
           </form>
         </details>
+      </div>
+      <div class="card">
+        <h4>已固化分析技能 (Executable Skills / SOP)</h4>
+        <div id="skillList" class="skill-list">暂无已保存技能</div>
       </div>
       <div class="card">
         <h4>Hybrid RAG 知识溯源引用</h4>
