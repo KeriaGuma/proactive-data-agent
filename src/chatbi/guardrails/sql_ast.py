@@ -73,15 +73,17 @@ def _cte_grain_map(tree: exp.Expression, entities: dict[str, Any]) -> dict[str, 
         direct = [t.name for t in _direct_tables_in_select(body)]
         group = body.args.get("group")
         grouped_cols = {c.name for c in group.find_all(exp.Column)} if group else set()
-        has_distinct_on = bool(body.args.get("distinct"))
-        # Check if CTE wraps a 1:N fact table without grouping/deduplicating by parent_key
+        distinct_node = body.args.get("distinct")
+        distinct_on = distinct_node.args.get("on") if isinstance(distinct_node, exp.Distinct) else None
+        distinct_on_cols = {c.name for c in distinct_on.find_all(exp.Column)} if distinct_on else set()
+        # Check if CTE wraps a 1:N fact table without grouping/deduplicating strictly to parent_key
         unagg_facts = []
         for tname in direct:
             emeta = entities.get(tname) or cte_meta.get(tname)
             if emeta and emeta.get("one_to_many_fact"):
                 pkey = emeta.get("parent_key")
-                if pkey and (grouped_cols == {pkey} or has_distinct_on):
-                    continue  # Properly pre-aggregated to parent entity grain!
+                if pkey and (grouped_cols == {pkey} or distinct_on_cols == {pkey}):
+                    continue  # Properly pre-aggregated or DISTINCT ON(parent_key) to parent entity grain!
                 unagg_facts.append((tname, emeta))
         if len(unagg_facts) == 1:
             _, emeta = unagg_facts[0]

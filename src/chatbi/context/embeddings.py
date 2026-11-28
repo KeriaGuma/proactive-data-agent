@@ -1,11 +1,13 @@
-"""Dense embedding clients, SQLite SHA-256 vector cache, and offline deterministic embedder."""
+"""Dense embedding clients, SQLite SHA-256 vector cache, and domain-agnostic subword n-gram embedder."""
 from __future__ import annotations
 
 import hashlib
 import json
 import math
 import os
+import re
 import time
+from collections.abc import Sequence
 from typing import Protocol
 
 import httpx
@@ -32,7 +34,7 @@ def cosine_similarity(a: list[float], b: list[float]) -> float:
 
 
 class HTTPEmbedder:
-    """OpenAI-compatible /embeddings client."""
+    """OpenAI-compatible /embeddings client for neural dense vector retrieval."""
 
     def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 20.0):
         if not api_key:
@@ -67,43 +69,55 @@ class HTTPEmbedder:
         return [[float(v) for v in item["embedding"]] for item in ordered]
 
 
-# Domain-aware bilingual concept anchors improve offline vector recall in zero-key tests.
-_CONCEPT_ANCHORS: tuple[tuple[str, ...], ...] = (
-    ("gmv", "成交额", "交易额", "销售额", "price", "freight_value", "含运费"),
-    ("item_sales", "商品金额", "商品销售额", "货款", "不含运费"),
-    ("paid_amount", "实付", "支付", "付款", "payment_value", "order_payments", "voucher"),
-    ("orders", "订单量", "订单数", "单量", "有效订单", "canceled", "unavailable"),
-    ("buyers", "客户数", "买家", "去重", "customer_unique_id", "customers"),
-    ("aov", "客单价", "笔单价", "单均", "平均订单金额"),
-    ("on_time_rate", "准时率", "准时送达", "延迟", "延误", "delivered", "order_delivered_customer_date"),
-    ("late_ship_rate", "超时发货", "最晚发货", "交物流", "shipping_limit_date", "order_delivered_carrier_date"),
-    ("avg_review", "评分", "评价", "好评", "差评", "review_score", "order_reviews"),
-    ("buyer_state", "买家州", "地区", "区域", "运营组", "customer_state", "region", "ops_regions"),
-    ("seller_state", "卖家州", "卖家", "seller_id", "sellers"),
-    ("category", "类目", "品类", "商品", "product_category_name", "products"),
-)
+def _subword_ngrams(text: str) -> list[str]:
+    """Extract domain-agnostic CJK 2/3-grams and ASCII identifier 3/4-grams (FastText-style)."""
+    grams: list[str] = []
+    lowered = text.lower()
+    for cjk_run in re.findall(r"[\u4e00-\u9fff]{2,}", lowered):
+        for n in (2, 3):
+            for i in range(len(cjk_run) - n + 1):
+                grams.append(f"c{n}:{cjk_run[i : i + n]}")
+    for word in re.findall(r"[a-z0-9]{3,}", lowered):
+        padded = f"<{word}>"
+        for n in (3, 4):
+            for i in range(len(padded) - n + 1):
+                grams.append(f"a{n}:{padded[i : i + n]}")
+    return grams
 
 
 class FeatureHashEmbedder:
-    """Deterministic L2-normalized signed feature hashing + bilingual concept projection (offline/CI safe)."""
+    """Domain-agnostic signed subword n-gram feature hashing with optional declarative catalog synonym projection.
 
-    def __init__(self, dim: int = 256):
+    Used strictly as the offline / zero-API-key fallback when `HTTPEmbedder` is not configured.
+    Contains zero hardcoded table, column, or metric names.
+    """
+
+    def __init__(self, dim: int = 256, synonym_groups: Sequence[Sequence[str]] | None = None):
         self.dim = dim
-        self.model_id = f"deterministic-hash-{dim}"
+        self.synonym_groups: tuple[tuple[str, ...], ...] = tuple(
+            tuple(term.lower() for term in grp if term and term.strip())
+            for grp in (synonym_groups or ())
+            if grp
+        )
+        self.model_id = f"subword-hash-{dim}"
+
+    def _hash_feature(self, vec: list[float], feat: str, weight: float = 1.0) -> None:
+        digest = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
+        bucket = int.from_bytes(digest[:4], "little") % self.dim
+        sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+        vec[bucket] += sign * weight
 
     def _encode_one(self, text: str) -> list[float]:
         vec = [0.0] * self.dim
-        tokens = tokenize_mixed(text)
         lowered = text.lower()
-        for idx, group in enumerate(_CONCEPT_ANCHORS):
-            hits = sum(1 for kw in group if kw in lowered)
+        for tok in tokenize_mixed(text):
+            self._hash_feature(vec, f"tok:{tok}", weight=1.2)
+        for gram in _subword_ngrams(text):
+            self._hash_feature(vec, gram, weight=0.6)
+        for idx, group in enumerate(self.synonym_groups):
+            hits = sum(1 for kw in group if kw and kw in lowered)
             if hits:
-                vec[idx % self.dim] += 2.5 * hits
-        for tok in tokens:
-            digest = hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest()
-            bucket = int.from_bytes(digest[:4], "little") % self.dim
-            sign = 1.0 if (digest[4] & 1) == 0 else -1.0
-            vec[bucket] += sign
+                self._hash_feature(vec, f"syn_group:{idx}", weight=1.8 * min(hits, 3))
         norm = math.sqrt(sum(v * v for v in vec)) or 1.0
         return [v / norm for v in vec]
 

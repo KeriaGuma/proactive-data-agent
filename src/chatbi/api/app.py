@@ -2,17 +2,18 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import threading
 from pathlib import Path
 from typing import Callable, Literal
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import Field
+from pydantic import Field, SecretStr
 
-from chatbi.api.auth import PrincipalRegistry
+from chatbi.api.auth import Principal, PrincipalRegistry
 from chatbi.context.embeddings import Embedder, HTTPEmbedder
 from chatbi.context.hybrid_rag import HybridRetriever
 from chatbi.contracts import AnalysisGoal, Plan, StreamEvent, Strict, uid
@@ -20,11 +21,37 @@ from chatbi.engine.database import Database, SQLRejected, readonly_sql
 from chatbi.engine.storage import Store, dumps
 from chatbi.guardrails.semantics import ASSETS_ROOT, Catalog
 from chatbi.models import HTTPModel, Model
+from chatbi.notifications.base import NotificationHub
+from chatbi.notifications.feishu import FeishuNotifier
+from chatbi.ontology.model import AlertActionRequest, BusinessEvent, BusinessOntology, load_ontology
 from chatbi.orchestration.router import AdaptiveOrchestrator
 from chatbi.orchestration.skills import SkillRunParams, execute_skill, extract_skill_from_session
 from chatbi.orchestration.tools import Tools
+from chatbi.proactive.scheduler import ProactiveScheduler
+from chatbi.proactive.sentinel import ProactiveSentinel
 
+APP_VERSION = "0.3.0"
 STATIC_DIR = Path(__file__).resolve().parents[1] / "static"
+SESSION_COOKIE = "chatbi_session"
+WORKBENCH_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' https://cdn.jsdelivr.net; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+
+
+class LoginRequest(Strict):
+    username: str = Field(min_length=1, max_length=64)
+    password: SecretStr = Field(min_length=1, max_length=256)
+
+
+class DemoSwitchRequest(Strict):
+    principal: str = Field(min_length=1, max_length=64)
 
 
 class ChatStreamRequest(Strict):
@@ -53,6 +80,27 @@ class SaveSkillRequest(Strict):
     description: str = Field(default="", max_length=300)
 
 
+class ProactiveScanRequest(Strict):
+    force: bool = False
+    monitor_ids: list[str] | None = None
+
+
+class DaemonControlRequest(Strict):
+    action: Literal["start", "stop"]
+    interval_seconds: int | None = Field(default=None, ge=5, le=86400)
+
+
+class CreateOntologyEventRequest(Strict):
+    name: str = Field(min_length=1, max_length=120)
+    start: str
+    end: str
+    affected_metrics: list[str] = Field(default_factory=lambda: ["*"])
+    affected_scopes: list[str] = Field(default_factory=lambda: ["*"])
+    expected_direction: Literal["drop", "spike", "both"] = "both"
+    suppress_alert: bool = True
+    note: str = Field(default="", max_length=500)
+
+
 def _enterprise_model_from_env() -> Model:
     """Enterprise deployment uses dedicated ENTERPRISE_LLM_* credentials (never personal CLI keys)."""
     key = os.getenv("ENTERPRISE_LLM_API_KEY", "")
@@ -70,18 +118,40 @@ def create_app(
     database_path: str | None = None,
     state_db_path: str | None = None,
     catalog: Catalog | None = None,
+    ontology: BusinessOntology | None = None,
     knowledge_dir: Path | None = None,
     model_factory: Callable[[], Model] | None = None,
     embedder: Embedder | None = None,
+    enable_watchdog_daemon: bool = False,
+    watchdog_interval_seconds: int = 300,
+    feishu_webhook_url: str | None = None,
+    require_signed_auth: bool | None = None,
 ) -> FastAPI:
     db_loc = database_path or os.getenv("CHATBI_DATABASE", "var/olist.duckdb")
     st_loc = state_db_path or os.getenv("CHATBI_STATE_DB", "var/state.sqlite")
+    strict_auth = (
+        os.getenv("CHATBI_STRICT_AUTH", "0") == "1"
+        if require_signed_auth is None
+        else bool(require_signed_auth)
+    )
     cat = catalog or Catalog()
+    ont = ontology or load_ontology()
     k_dir = knowledge_dir or (ASSETS_ROOT / "knowledge")
     store = Store(st_loc)
     principals = PrincipalRegistry()
+    feishu = FeishuNotifier(webhook_url=feishu_webhook_url)
+    hub = NotificationHub([feishu])
+    sentinel = ProactiveSentinel(
+        database_path=db_loc,
+        store=store,
+        catalog=cat,
+        ontology=ont,
+        principals=principals,
+        hub=hub,
+        knowledge_dir=k_dir,
+    )
+    scheduler = ProactiveScheduler(sentinel, interval_seconds=watchdog_interval_seconds)
 
-    # Use enterprise embedder only if explicitly supplied; default to deterministic cached embedder
     ent_embedder = embedder
     if ent_embedder is None and os.getenv("ENTERPRISE_EMBEDDING_API_KEY"):
         ent_embedder = HTTPEmbedder(
@@ -92,28 +162,111 @@ def create_app(
     retriever = HybridRetriever(cat, knowledge_dir=k_dir, embedder=ent_embedder, store=store)
     llm_factory = model_factory or _enterprise_model_from_env
 
-    app = FastAPI(title="ChatBI Agent API", version="0.2.0")
+    @contextlib.asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        if enable_watchdog_daemon or os.getenv("CHATBI_WATCHDOG_DAEMON") == "1":
+            scheduler.start()
+        try:
+            yield
+        finally:
+            scheduler.stop()
+
+    app = FastAPI(title="ChatBI Proactive Data Agent API", version=APP_VERSION, lifespan=_lifespan)
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-    def resolve_principal(x_tenant_principal: str | None):
+    @app.middleware("http")
+    async def _security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("Content-Security-Policy", WORKBENCH_CSP)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        return response
+
+    def current_principal(
+        request: Request,
+        authorization: str | None = Header(default=None),
+        x_tenant_principal: str | None = Header(default=None),
+    ) -> Principal:
+        bearer = None
+        if authorization and authorization.lower().startswith("bearer "):
+            bearer = authorization[7:].strip()
+        cookie_tok = request.cookies.get(SESSION_COOKIE)
+        signed_tok = bearer or cookie_tok
+        if signed_tok:
+            verified = principals.resolve_token(signed_tok)
+            if verified is None:
+                raise HTTPException(status_code=401, detail="Invalid or expired session token")
+            return verified
+        if strict_auth:
+            raise HTTPException(status_code=401, detail="Authentication required (use POST /api/v1/auth/login)")
         try:
-            return principals.resolve(x_tenant_principal)
+            return principals.resolve(x_tenant_principal or "hq_analyst")
         except KeyError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
+    def require_admin(principal: Principal = Depends(current_principal)) -> Principal:
+        if principal.role != "admin":
+            raise HTTPException(status_code=403, detail=f"Admin role required (current principal: {principal.username})")
+        return principal
+
     def scoped_session_id(principal_id: str, raw_session: str) -> str:
         return f"{principal_id}::{raw_session}"
+
+    def _attach_session_cookie(response: Response, token: str) -> None:
+        response.set_cookie(
+            SESSION_COOKIE,
+            token,
+            httponly=True,
+            samesite="lax",
+            max_age=28_800,
+            path="/",
+        )
 
     @app.get("/")
     def index():
         return FileResponse(STATIC_DIR / "index.html")
 
+    @app.post("/api/v1/auth/login")
+    def login(req: LoginRequest, response: Response):
+        try:
+            principal, token = principals.authenticate(req.username, req.password.get_secret_value())
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        _attach_session_cookie(response, token)
+        return {
+            "principal": principal.username,
+            "display_name": principal.display_name,
+            "role": principal.role,
+            "scope": principal.scope.model_dump(),
+            "token": token,
+        }
+
+    @app.post("/api/v1/auth/demo-switch")
+    def demo_switch(req: DemoSwitchRequest, response: Response):
+        if strict_auth:
+            raise HTTPException(status_code=403, detail="Demo role switch is disabled when CHATBI_STRICT_AUTH=1")
+        try:
+            principal = principals.resolve(req.principal)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        token = principals.issue_token(principal.username)
+        _attach_session_cookie(response, token)
+        return {
+            "principal": principal.username,
+            "display_name": principal.display_name,
+            "role": principal.role,
+            "scope": principal.scope.model_dump(),
+            "token": token,
+        }
+
     @app.get("/api/v1/health")
     def health():
         return {
             "status": "ok",
-            "version": "0.2.0",
+            "version": APP_VERSION,
+            "strict_auth": strict_auth,
             "sqlite_journal_mode": store.journal_mode(),
             "semantic_version": cat.version,
             "semantic_hash": cat.hash[:16],
@@ -132,6 +285,7 @@ def create_app(
             "version": cat.version,
             "currency": cat.currency,
             "window": [str(cat.spec.start), str(cat.spec.end)],
+            "strict_auth": strict_auth,
             "metrics": [
                 {"id": m["id"], "name": m["name"], "compiled": m["id"] in cat.contracts}
                 for m in cat.data["metrics"]
@@ -143,9 +297,8 @@ def create_app(
     @app.post("/api/v1/query/plan")
     def run_compiled_plan(
         req: CompiledPlanRequest,
-        x_tenant_principal: str | None = Header(default="hq_analyst"),
+        principal: Principal = Depends(current_principal),
     ):
-        principal = resolve_principal(x_tenant_principal)
         sid = scoped_session_id(principal.username, req.session_id)
         db = Database(db_loc, tenant_scope=principal.scope, rls_policies=cat.rls_policies, restricted_columns=cat.restricted_columns)
         tools = Tools(db, cat, store, knowledge_dir=k_dir, retriever=retriever)
@@ -161,9 +314,8 @@ def create_app(
     @app.post("/api/v1/chat/stream")
     async def chat_stream(
         req: ChatStreamRequest,
-        x_tenant_principal: str | None = Header(default="hq_analyst"),
+        principal: Principal = Depends(current_principal),
     ):
-        principal = resolve_principal(x_tenant_principal)
         sid = scoped_session_id(principal.username, req.session_id)
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[StreamEvent | None] = asyncio.Queue()
@@ -218,9 +370,8 @@ def create_app(
         artifact_id: str,
         offset: int = 0,
         limit: int = 50,
-        x_tenant_principal: str | None = Header(default="hq_analyst"),
+        principal: Principal = Depends(current_principal),
     ):
-        principal = resolve_principal(x_tenant_principal)
         sid = scoped_session_id(principal.username, session_id)
         try:
             item = store.get(sid, artifact_id)
@@ -243,33 +394,50 @@ def create_app(
     @app.post("/api/v1/feedback")
     def submit_feedback(
         req: FeedbackRequest,
-        x_tenant_principal: str | None = Header(default="hq_analyst"),
+        principal: Principal = Depends(current_principal),
     ):
-        principal = resolve_principal(x_tenant_principal)
         try:
             readonly_sql(req.corrected_sql, cat.tables, "duckdb")
         except SQLRejected as exc:
             raise HTTPException(status_code=400, detail=f"Invalid corrected_sql: {exc}") from exc
+        # Anti-poisoning gate: restricted regional tenants submit to pending review queue;
+        # only admin (hq_analyst) entries or explicit admin approvals enter the global RAG corpus.
+        status = "approved" if principal.role == "admin" else "pending_review"
         record = store.add_feedback(
             question=req.question,
             corrected_sql=req.corrected_sql,
             note=req.note,
             principal=principal.username,
-            status="approved",
+            status=status,
         )
+        indexed = retriever.reload_few_shots(store) if status == "approved" else len(retriever.few_shot_ids)
+        return {"feedback": record, "few_shot_corpus_size": indexed}
+
+    @app.post("/api/v1/feedback/{feedback_id}/approve")
+    def approve_feedback_item(
+        feedback_id: str,
+        _admin: Principal = Depends(require_admin),
+    ):
+        record = store.approve_feedback(feedback_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"Feedback not found: {feedback_id}")
         indexed = retriever.reload_few_shots(store)
         return {"feedback": record, "few_shot_corpus_size": indexed}
 
     @app.get("/api/v1/feedback")
-    def list_feedback():
-        return {"examples": store.list_feedback(status="approved", limit=100)}
+    def list_feedback(
+        status: Literal["approved", "pending_review"] = "approved",
+        principal: Principal = Depends(current_principal),
+    ):
+        if status != "approved" and principal.role != "admin":
+            raise HTTPException(status_code=403, detail="Admin role required to inspect pending review queue")
+        return {"examples": store.list_feedback(status=status, limit=100)}
 
     @app.post("/api/v1/skills")
     def create_skill(
         req: SaveSkillRequest,
-        x_tenant_principal: str | None = Header(default="hq_analyst"),
+        principal: Principal = Depends(current_principal),
     ):
-        principal = resolve_principal(x_tenant_principal)
         sid = scoped_session_id(principal.username, req.session_id)
         try:
             skill = extract_skill_from_session(
@@ -284,16 +452,15 @@ def create_app(
         return {"skill": skill}
 
     @app.get("/api/v1/skills")
-    def get_skills():
+    def get_skills(_principal: Principal = Depends(current_principal)):
         return {"skills": store.list_skills(limit=50)}
 
     @app.post("/api/v1/skills/{skill_id}/run")
     def run_saved_skill(
         skill_id: str,
         params: SkillRunParams | None = None,
-        x_tenant_principal: str | None = Header(default="hq_analyst"),
+        principal: Principal = Depends(current_principal),
     ):
-        principal = resolve_principal(x_tenant_principal)
         skill = store.get_skill(skill_id)
         if not skill:
             raise HTTPException(status_code=404, detail=f"Skill not found: {skill_id}")
@@ -303,5 +470,113 @@ def create_app(
             return execute_skill(skill, params or SkillRunParams(), tools, store)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # ── Business Ontology & Proactive Watchdog APIs ──
+
+    @app.get("/api/v1/ontology")
+    def get_ontology(_principal: Principal = Depends(current_principal)):
+        return ont.to_summary(dynamic_events=sentinel.dynamic_events())
+
+    @app.post("/api/v1/ontology/events")
+    def create_ontology_event(
+        req: CreateOntologyEventRequest,
+        _admin: Principal = Depends(require_admin),
+    ):
+        ev = BusinessEvent(
+            id=uid("evt"),
+            name=req.name,
+            start=req.start,
+            end=req.end,
+            affected_metrics=req.affected_metrics,
+            affected_scopes=req.affected_scopes,
+            expected_direction=req.expected_direction,
+            suppress_alert=req.suppress_alert,
+            note=req.note,
+            source="user_feedback",
+        )
+        sentinel.register_event(ev)
+        return {"event": ev.model_dump(mode="json")}
+
+    @app.get("/api/v1/proactive/status")
+    def proactive_status(principal: Principal = Depends(current_principal)):
+        alerts = store.list_alerts(principal=principal.username, limit=200)
+        return {
+            **scheduler.status(),
+            "ontology_id": ont.id,
+            "ontology_hash": ont.hash[:16],
+            "feishu_configured": bool(feishu.webhook_url),
+            "feishu_mode": "live" if feishu.webhook_url else "dry_run_outbox",
+            "alert_counts": {
+                "total": len(alerts),
+                "open": sum(1 for a in alerts if a["status"] == "open"),
+                "suppressed": sum(1 for a in alerts if a["status"] == "suppressed"),
+                "acknowledged": sum(1 for a in alerts if a["status"] == "acknowledged"),
+                "resolved": sum(1 for a in alerts if a["status"] == "resolved"),
+                "false_positive": sum(1 for a in alerts if a["status"] == "false_positive"),
+            },
+            "recent_runs": store.list_proactive_runs(limit=10) if principal.role == "admin" else [],
+        }
+
+    @app.post("/api/v1/proactive/scan")
+    def trigger_proactive_scan(
+        req: ProactiveScanRequest | None = None,
+        principal: Principal = Depends(current_principal),
+    ):
+        body = req or ProactiveScanRequest()
+        # Non-admin tenants may only scan monitors scoped to their own principal
+        monitor_ids = body.monitor_ids
+        if principal.role != "admin":
+            own_ids = [m.id for m in ont.monitors if m.principal == principal.username]
+            monitor_ids = [m for m in (monitor_ids or own_ids) if m in own_ids]
+        return scheduler.trigger_now(force=body.force, monitor_ids=monitor_ids)
+
+    @app.post("/api/v1/proactive/daemon")
+    def control_proactive_daemon(
+        req: DaemonControlRequest,
+        _admin: Principal = Depends(require_admin),
+    ):
+        if req.interval_seconds is not None:
+            scheduler.interval_seconds = req.interval_seconds
+        if req.action == "start":
+            scheduler.start()
+        else:
+            scheduler.stop()
+        return scheduler.status()
+
+    @app.get("/api/v1/proactive/alerts")
+    def list_proactive_alerts(
+        status: str | None = None,
+        limit: int = 50,
+        principal: Principal = Depends(current_principal),
+    ):
+        alerts = store.list_alerts(principal=principal.username, status=status, limit=min(limit, 200))
+        return {"principal": principal.username, "alerts": alerts}
+
+    @app.post("/api/v1/proactive/alerts/{alert_id}/action")
+    def act_on_alert(
+        alert_id: str,
+        req: AlertActionRequest,
+        principal: Principal = Depends(current_principal),
+    ):
+        try:
+            return sentinel.apply_action(alert_id, req, actor_principal=principal.username)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @app.get("/api/v1/proactive/outbox")
+    def list_notification_outbox(
+        alert_id: str | None = None,
+        limit: int = 30,
+        principal: Principal = Depends(current_principal),
+    ):
+        return {
+            "receipts": store.list_outbox(
+                alert_id=alert_id,
+                principal=principal.username,
+                limit=min(limit, 100),
+            )
+        }
 
     return app

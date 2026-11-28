@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[test]"
+
+      - name: Run unit, architectural isolation, and AST adversarial tests
+        run: pytest -q
+
+      - name: Verify zero-key demo warehouse seeder & offline retrieval ablation
+        run: |
+          python scripts/seed_demo.py --output var/ci_demo.duckdb --overwrite
+          PYTHONPATH=src python scripts/eval_retrieval.py
+
+      - name: Check Workbench frontend JavaScript syntax
+        run: node --check src/chatbi/static/app.js

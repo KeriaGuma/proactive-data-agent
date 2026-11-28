@@ -96,6 +96,42 @@ class Store:
                     created REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_skills_created ON analytical_skills(created DESC);
+                CREATE TABLE IF NOT EXISTS proactive_alerts(
+                    id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    monitor_id TEXT NOT NULL,
+                    principal TEXT NOT NULL,
+                    alert_type TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    dedup_key TEXT NOT NULL UNIQUE,
+                    payload TEXT NOT NULL,
+                    created REAL NOT NULL,
+                    updated REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_proactive_alerts_status ON proactive_alerts(status, created DESC);
+                CREATE TABLE IF NOT EXISTS proactive_runs(
+                    id TEXT PRIMARY KEY,
+                    trigger TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    created REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ontology_events(
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    created REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS notification_outbox(
+                    id TEXT PRIMARY KEY,
+                    alert_id TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    created REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_outbox_created ON notification_outbox(created DESC);
                 """
             )
 
@@ -221,6 +257,25 @@ class Store:
             for r in rows
         ]
 
+    def approve_feedback(self, feedback_id: str) -> dict | None:
+        with self.connect() as c:
+            c.execute("UPDATE feedback_examples SET status='approved' WHERE id=?", (feedback_id,))
+            row = c.execute(
+                "SELECT id, question, corrected_sql, note, principal, status, created FROM feedback_examples WHERE id=?",
+                (feedback_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "id": row[0],
+            "question": row[1],
+            "corrected_sql": row[2],
+            "note": row[3],
+            "principal": row[4],
+            "status": row[5],
+            "created": row[6],
+        }
+
     def save_skill(self, *, skill_id: str, name: str, description: str, kind: str, blueprint: dict, owner: str) -> dict:
         now = time.time()
         with self.connect() as c:
@@ -275,3 +330,136 @@ class Store:
             }
             for r in rows
         ]
+
+    # ── Proactive Sentinel & Business Ontology Persistence ──
+
+    def find_alert_by_dedup(self, dedup_key: str) -> dict | None:
+        with self.connect() as c:
+            row = c.execute(
+                "SELECT payload FROM proactive_alerts WHERE dedup_key=?",
+                (dedup_key,),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def save_alert(self, alert: dict) -> dict:
+        with self.connect() as c:
+            c.execute(
+                "INSERT INTO proactive_alerts(id, run_id, monitor_id, principal, alert_type, severity, status, dedup_key, payload, created, updated) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(dedup_key) DO UPDATE SET "
+                "run_id=excluded.run_id, alert_type=excluded.alert_type, severity=excluded.severity, "
+                "status=excluded.status, payload=excluded.payload, updated=excluded.updated",
+                (
+                    alert["id"],
+                    alert["run_id"],
+                    alert["monitor_id"],
+                    alert["principal"],
+                    alert["alert_type"],
+                    alert["severity"],
+                    alert["status"],
+                    alert["dedup_key"],
+                    dumps(alert),
+                    alert["created"],
+                    alert["updated"],
+                ),
+            )
+        return alert
+
+    def get_alert(self, alert_id: str) -> dict | None:
+        with self.connect() as c:
+            row = c.execute("SELECT payload FROM proactive_alerts WHERE id=?", (alert_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def list_alerts(
+        self,
+        *,
+        principal: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if principal and principal != "hq_analyst":
+            clauses.append("principal=?")
+            params.append(principal)
+        if status:
+            clauses.append("status=?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        with self.connect() as c:
+            rows = c.execute(
+                f"SELECT payload FROM proactive_alerts {where} ORDER BY created DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [json.loads(r[0]) for r in rows]
+
+    def record_proactive_run(self, *, run_id: str, trigger: str, status: str, summary: dict) -> dict:
+        now = time.time()
+        with self.connect() as c:
+            c.execute(
+                "INSERT INTO proactive_runs(id, trigger, status, summary, created) VALUES(?,?,?,?,?)",
+                (run_id, trigger, status, dumps(summary), now),
+            )
+        return {"id": run_id, "trigger": trigger, "status": status, "summary": summary, "created": now}
+
+    def list_proactive_runs(self, limit: int = 20) -> list[dict]:
+        with self.connect() as c:
+            rows = c.execute(
+                "SELECT id, trigger, status, summary, created FROM proactive_runs ORDER BY created DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [
+            {"id": r[0], "trigger": r[1], "status": r[2], "summary": json.loads(r[3]), "created": r[4]}
+            for r in rows
+        ]
+
+    def save_ontology_event(self, event: dict) -> dict:
+        now = time.time()
+        with self.connect() as c:
+            c.execute(
+                "INSERT INTO ontology_events(id, name, payload, created) VALUES(?,?,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET name=excluded.name, payload=excluded.payload",
+                (event["id"], event["name"], dumps(event), now),
+            )
+        return event
+
+    def list_ontology_events(self) -> list[dict]:
+        with self.connect() as c:
+            rows = c.execute("SELECT payload FROM ontology_events ORDER BY created DESC").fetchall()
+        return [json.loads(r[0]) for r in rows]
+
+    def save_outbox_receipt(self, receipt: dict) -> dict:
+        with self.connect() as c:
+            c.execute(
+                "INSERT INTO notification_outbox(id, alert_id, channel, status, payload, created) VALUES(?,?,?,?,?,?)",
+                (
+                    receipt["id"],
+                    receipt["alert_id"],
+                    receipt["channel"],
+                    receipt["status"],
+                    dumps(receipt),
+                    receipt["created"],
+                ),
+            )
+        return receipt
+
+    def list_outbox(self, *, alert_id: str | None = None, principal: str | None = None, limit: int = 50) -> list[dict]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if alert_id:
+            clauses.append("o.alert_id=?")
+            params.append(alert_id)
+        if principal and principal != "hq_analyst":
+            clauses.append("a.principal=?")
+            params.append(principal)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        with self.connect() as c:
+            rows = c.execute(
+                f"SELECT o.payload FROM notification_outbox o "
+                f"LEFT JOIN proactive_alerts a ON a.id = o.alert_id "
+                f"{where} ORDER BY o.created DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [json.loads(r[0]) for r in rows]

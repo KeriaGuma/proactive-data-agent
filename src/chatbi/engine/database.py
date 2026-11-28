@@ -34,11 +34,17 @@ def readonly_sql(sql: str, tables: set[str], dialect: str = "duckdb") -> str:
     )
     if any(isinstance(node, forbidden) for node in tree.walk()):
         raise SQLRejected("查询包含被禁止的写入或管理语句")
-    ctes = {node.alias_or_name for node in tree.find_all(exp.CTE)}
+    known_lower = {t.lower() for t in tables}
+    ctes = {node.alias_or_name.lower() for node in tree.find_all(exp.CTE)}
+    if any(name.startswith("__rls_") for name in ctes):
+        raise SQLRejected("不允许使用系统保留前缀 __rls_ 定义 CTE")
+    shadowed = ctes & known_lower
+    if shadowed:
+        raise SQLRejected(f"禁止定义与物理表同名的 CTE 遮蔽表引用: {sorted(shadowed)}")
     for table in tree.find_all(exp.Table):
         if not isinstance(table.this, exp.Identifier) or table.catalog or table.db:
             raise SQLRejected("不允许外部表函数、跨库访问或系统目录引用")
-        if table.name not in tables | ctes:
+        if table.name.lower() not in known_lower | ctes:
             raise SQLRejected(f"未知或未授权的表: {table.name}")
     for fn in tree.find_all(exp.Anonymous):
         if fn.name.lower() not in ALLOWED_CUSTOM_FUNCTIONS:
@@ -57,16 +63,24 @@ def inject_tenant_rls(
         return sql
     if not scope.allowed_values:
         raise SQLRejected("当前租户权限范围为空，拒绝查询")
-    dim_policy = rls_policies.get(scope.dimension or "")
-    if not dim_policy:
+    dim_policy_raw = rls_policies.get(scope.dimension or "")
+    if not dim_policy_raw:
         raise SQLRejected(f"未定义维度 {scope.dimension!r} 的行级安全策略")
+    dim_policy = {k.lower(): v for k, v in dim_policy_raw.items()}
 
     tree = sqlglot.parse_one(sql, read=dialect)
-    user_ctes = {c.alias_or_name for c in tree.find_all(exp.CTE)}
+    user_ctes = {c.alias_or_name.lower() for c in tree.find_all(exp.CTE)}
+    if any(name.startswith("__rls_") for name in user_ctes):
+        raise SQLRejected("rls_guard: 禁止使用系统保留前缀 __rls_")
+    shadowed = user_ctes & set(dim_policy)
+    if shadowed:
+        raise SQLRejected(f"rls_guard: 禁止定义与受保护物理表同名的 CTE 遮蔽行级隔离: {sorted(shadowed)}")
+
     referenced_protected: list[str] = []
     for tbl in tree.find_all(exp.Table):
-        if tbl.name in dim_policy and tbl.name not in user_ctes and tbl.name not in referenced_protected:
-            referenced_protected.append(tbl.name)
+        tname = tbl.name.lower()
+        if tname in dim_policy and tname not in user_ctes and tname not in referenced_protected:
+            referenced_protected.append(tname)
     if not referenced_protected:
         return sql
 
@@ -74,9 +88,15 @@ def inject_tenant_rls(
     rls_alias_map = {name: f"__rls_{name}" for name in referenced_protected}
 
     def rewrite_table(node: exp.Expression) -> exp.Expression:
-        if isinstance(node, exp.Table) and node.name in rls_alias_map and node.name not in user_ctes and not node.db:
+        if (
+            isinstance(node, exp.Table)
+            and node.name.lower() in rls_alias_map
+            and node.name.lower() not in user_ctes
+            and not node.db
+        ):
+            tname = node.name.lower()
             alias = node.args.get("alias") or exp.TableAlias(this=exp.to_identifier(node.name))
-            return exp.Table(this=exp.to_identifier(rls_alias_map[node.name]), alias=alias)
+            return exp.Table(this=exp.to_identifier(rls_alias_map[tname]), alias=alias)
         return node
 
     rewritten = tree.transform(rewrite_table)
@@ -100,18 +120,64 @@ def enforce_column_rbac(
     restricted_columns: dict[str, list[str]] | None,
     dialect: str = "duckdb",
 ) -> str:
-    """Block sensitive PII/free-text columns and SELECT * on restricted tables for non-global tenants."""
+    """Block sensitive PII/free-text columns, whole-row struct projections, COLUMNS(), and SELECT * on restricted tables."""
     if scope is None or scope.unrestricted or not restricted_columns:
         return sql
     tree = sqlglot.parse_one(sql, read=dialect)
     restricted_all = {col.lower() for cols in restricted_columns.values() for col in cols}
-    referenced_tables = {t.name.lower() for t in tree.find_all(exp.Table)}
     protected_tables = {t.lower() for t in restricted_columns}
-    if referenced_tables & protected_tables:
-        for star in tree.find_all(exp.Star):
-            parent_select = star.find_ancestor(exp.Select)
-            if parent_select and not isinstance(star.parent, exp.Count):
-                raise SQLRejected("column_rbac: 受限角色禁止对含敏感字段的表执行 SELECT *，请显式列出授权字段")
+
+    if list(tree.find_all(exp.Columns)):
+        raise SQLRejected("column_rbac: 受限角色禁止使用动态 COLUMNS() 通配表达式")
+
+    for select in tree.find_all(exp.Select):
+        direct_tables: set[str] = set()
+        protected_bindings: set[str] = set()
+        from_clause = select.args.get("from_") or select.args.get("from")
+        if from_clause and isinstance(from_clause.this, exp.Table):
+            tbl = from_clause.this
+            tname = tbl.name.lower()
+            direct_tables.add(tname)
+            if tname in protected_tables:
+                protected_bindings.add((tbl.alias or tbl.name).lower())
+        for join in select.args.get("joins") or []:
+            if isinstance(join.this, exp.Table):
+                tbl = join.this
+                tname = tbl.name.lower()
+                direct_tables.add(tname)
+                if tname in protected_tables:
+                    protected_bindings.add((tbl.alias or tbl.name).lower())
+            for ident in join.args.get("using") or []:
+                uname = ident.name.lower() if hasattr(ident, "name") else str(ident).lower()
+                if uname in restricted_all:
+                    raise SQLRejected(f"column_rbac: 当前角色无权在 USING 子句访问敏感列 {uname}")
+
+        # Block whole-row struct references (e.g., DuckDB `SELECT c FROM customers c` or `CAST(c AS VARCHAR)`)
+        if protected_bindings:
+            for col in select.find_all(exp.Column):
+                if col.find_ancestor(exp.Select) is not select:
+                    continue
+                if not col.table and col.name.lower() in protected_bindings:
+                    raise SQLRejected(
+                        f"column_rbac: 受限角色禁止将含敏感字段的表别名 {col.name!r} 作为整行结构体读取，请显式列出授权字段"
+                    )
+
+    for star in tree.find_all(exp.Star):
+        if isinstance(star.parent, exp.Count):
+            continue
+        parent_select = star.find_ancestor(exp.Select)
+        if not parent_select:
+            continue
+        direct_tables = set()
+        from_clause = parent_select.args.get("from_") or parent_select.args.get("from")
+        if from_clause and isinstance(from_clause.this, exp.Table):
+            direct_tables.add(from_clause.this.name.lower())
+        for join in parent_select.args.get("joins") or []:
+            if isinstance(join.this, exp.Table):
+                direct_tables.add(join.this.name.lower())
+        if direct_tables & protected_tables:
+            raise SQLRejected("column_rbac: 受限角色禁止对含敏感字段的表执行 SELECT *，请显式列出授权字段")
+
     for col in tree.find_all(exp.Column):
         if col.name.lower() in restricted_all:
             raise SQLRejected(f"column_rbac: 当前角色无权访问敏感列 {col.name}")
@@ -138,6 +204,9 @@ def enforce_detail_limit(sql: str, detail_limit: int | None = 1000, dialect: str
 
 class Database:
     """Read-only DuckDB / PostgreSQL execution engine with timeout interruption, AST RLS, and column RBAC."""
+
+    _schema_cache: dict[str, list[dict]] = {}
+    _schema_lock = threading.Lock()
 
     def __init__(
         self,
@@ -176,11 +245,11 @@ class Database:
         )
 
     def identity(self) -> str | None:
-        if self.postgres:
+        if self.postgres or self.location == ":memory:":
             return None
         p = Path(self.location).resolve()
         stat = p.stat()
-        return hashlib.sha256(f"{p.name}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()
+        return hashlib.sha256(f"{p}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()
 
     @contextmanager
     def connect(self):
@@ -216,6 +285,12 @@ class Database:
         )
 
     def schema(self) -> list[dict]:
+        ident = self.identity()
+        if ident is not None:
+            with self._schema_lock:
+                cached = self._schema_cache.get(ident)
+                if cached is not None:
+                    return list(cached)
         with self.connect() as c:
             cursor = c.cursor() if self.postgres else c
             cursor.execute(
@@ -223,22 +298,37 @@ class Database:
                 "WHERE table_schema IN ('public', 'main') ORDER BY table_name, ordinal_position"
             )
             rows = cursor.fetchall()
-        return [{"table": r[0], "column": r[1], "type": r[2]} for r in rows]
+        cols = [{"table": r[0], "column": r[1], "type": r[2]} for r in rows]
+        if ident is not None:
+            with self._schema_lock:
+                if len(self._schema_cache) > 64:
+                    self._schema_cache.clear()
+                self._schema_cache[ident] = cols
+        return list(cols)
 
     def execute(self, sql: str) -> Table:
         known = {r["table"] for r in self.schema()}
-        readonly_sql(sql, known, self.dialect)
-        enforce_column_rbac(sql, self.tenant_scope, self.restricted_columns, self.dialect)
-        bounded_sql = enforce_detail_limit(sql, self.detail_limit, self.dialect)
-        effective_sql = inject_tenant_rls(bounded_sql, self.tenant_scope, self.rls_policies, self.dialect)
+        # Semantic compiler emits DuckDB dialect SQL; allow either DuckDB or native Postgres on Postgres backends
+        parse_dialect = self.dialect
+        if self.postgres:
+            try:
+                readonly_sql(sql, known, "postgres")
+            except Exception:
+                readonly_sql(sql, known, "duckdb")
+                parse_dialect = "duckdb"
+        else:
+            readonly_sql(sql, known, "duckdb")
+        enforce_column_rbac(sql, self.tenant_scope, self.restricted_columns, parse_dialect)
+        bounded_sql = enforce_detail_limit(sql, self.detail_limit, parse_dialect)
+        effective_sql = inject_tenant_rls(bounded_sql, self.tenant_scope, self.rls_policies, parse_dialect)
         with self.connect() as c:
             timer = None if self.postgres else threading.Timer(self.timeout, c.interrupt)
             if timer:
                 timer.start()
             try:
                 cursor = c.cursor() if self.postgres else c
-                if self.postgres:
-                    effective_sql = sqlglot.transpile(effective_sql, read="duckdb", write="postgres")[0]
+                if self.postgres and parse_dialect != "postgres":
+                    effective_sql = sqlglot.transpile(effective_sql, read=parse_dialect, write="postgres")[0]
                 cursor.execute(effective_sql)
                 rows = cursor.fetchmany(self.max_rows + 1)
                 if len(rows) > self.max_rows:

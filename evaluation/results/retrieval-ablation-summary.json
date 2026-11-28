@@ -1,0 +1,35 @@
+{
+  "queries": 16,
+  "modes": {
+    "bm25_no_fk": {
+      "table_set_recall": 0.5,
+      "metric_recall_at_3": 1.0,
+      "fk_joinable_rate": 0.5,
+      "raw_counts": {
+        "table_full_recall": 8,
+        "metric_recall_at_3": 16,
+        "fk_joinable": 8
+      }
+    },
+    "subword_vec_no_fk": {
+      "table_set_recall": 0.4375,
+      "metric_recall_at_3": 1.0,
+      "fk_joinable_rate": 0.4375,
+      "raw_counts": {
+        "table_full_recall": 7,
+        "metric_recall_at_3": 16,
+        "fk_joinable": 7
+      }
+    },
+    "hybrid_rrf_fk_closure": {
+      "table_set_recall": 0.75,
+      "metric_recall_at_3": 1.0,
+      "fk_joinable_rate": 0.75,
+      "raw_counts": {
+        "table_full_recall": 12,
+        "metric_recall_at_3": 16,
+        "fk_joinable": 12
+      }
+    }
+  }
+}

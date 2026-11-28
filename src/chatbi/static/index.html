@@ -9,8 +9,12 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="badge-accent">ChatBI v0.2</span>
-      <strong>Verifiable Analytics &amp; Root-Cause Investigation Agent</strong>
+      <span class="badge-accent">ChatBI v0.3</span>
+      <strong>Proactive Data Agent &amp; Business Ontology</strong>
+      <nav class="tab-nav">
+        <button id="tabProactive" type="button" class="tab-btn active">🛡️ 主动看护中心 <span id="openAlertBadge" class="pill">0</span></button>
+        <button id="tabChat" type="button" class="tab-btn">💬 交互问数与归因</button>
+      </nav>
     </div>
     <div class="controls">
       <label>编排模式
@@ -28,7 +32,41 @@
     </div>
   </header>
 
-  <main class="layout">
+  <main id="proactiveView" class="proactive-layout">
+    <section class="proactive-main">
+      <div class="proactive-toolbar card">
+        <div class="toolbar-left">
+          <span id="daemonStatusBadge" class="status-pill status-idle">守护进程：未启动</span>
+          <span id="feishuModeBadge" class="status-pill status-info">飞书接口：检测中...</span>
+          <span id="scanSummaryText" class="muted-text">点击“立即巡检”按业务本体执行零幻觉异动扫描与二阶归因</span>
+        </div>
+        <div class="toolbar-actions">
+          <button id="runScanBtn" type="button" class="btn-primary">🔍 立即巡检</button>
+          <button id="forceScanBtn" type="button" class="btn-secondary">↻ 强制重扫</button>
+          <button id="toggleDaemonBtn" type="button" class="btn-secondary">▶ 启动常驻守护</button>
+        </div>
+      </div>
+      <div id="alertsFeed" class="alerts-feed">
+        <div class="empty-hint">
+          <h3>常驻主动型 Data Agent 已就绪</h3>
+          <p>无需等待业务人员提问：系统按 <strong>四层业务本体</strong> 定期感知指标波动，先做 <strong>数据完整性门控</strong> 与 <strong>已知事件日历降噪</strong>，命中异常后自动触发 <strong>两因素分解 + 二阶正交下钻归因</strong>，并生成可审计的 <strong>飞书交互卡片</strong>。</p>
+        </div>
+      </div>
+    </section>
+
+    <aside class="inspector-pane">
+      <div class="card">
+        <h4>飞书机器人卡片预览 (Feishu Interactive Card Outbox)</h4>
+        <div id="feishuPreviewBox" class="artifact-view">点击任意告警卡片上的“📨 飞书卡片”查看完整推送 JSON 与审计凭证</div>
+      </div>
+      <div class="card">
+        <h4>轻量业务本体 (4-Layer Business Ontology)</h4>
+        <div id="ontologyView" class="artifact-view">加载中...</div>
+      </div>
+    </aside>
+  </main>
+
+  <main id="chatView" class="layout" style="display:none">
     <section class="chat-pane">
       <div id="timeline" class="timeline">
         <div class="empty-hint">

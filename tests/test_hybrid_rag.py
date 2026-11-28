@@ -65,3 +65,12 @@ def test_fk_closure_and_hybrid_retriever(tmp_path: Path):
     assert any("fulfillment_playbook" in c["chunk_id"] for c in bundle.knowledge_chunks)
     recalled_tables = [t["table"] for t in bundle.tables]
     assert "orders" in recalled_tables and "order_items" in recalled_tables
+
+
+def test_embedder_module_has_zero_domain_hardcoding():
+    import inspect
+    from chatbi.context import embeddings
+
+    src = inspect.getsource(embeddings).lower()
+    for forbidden in ("olist", "gmv", "order_payments", "voucher", "shipping_limit_date", "customer_unique_id"):
+        assert forbidden not in src, f"Domain term {forbidden!r} must live in declarative YAML, not embeddings.py"

@@ -132,13 +132,13 @@ def expand_fk_closure(selected_tables: list[str], schema_graph: dict[str, Any]) 
                 if nxt not in visited:
                     visited.add(nxt)
                     queue.append(path + [nxt])
-        return [src, dst]
+        return []
 
     closed = list(dict.fromkeys(selected_tables))
-    anchor = closed[0]
-    for target in list(closed[1:]):
-        if anchor in entities and target in entities:
-            for bridge in shortest_path(anchor, target):
+    initial = [t for t in closed if t in entities]
+    for idx, src in enumerate(initial):
+        for dst in initial[idx + 1 :]:
+            for bridge in shortest_path(src, dst):
                 if bridge not in closed:
                     closed.append(bridge)
     return closed
@@ -156,7 +156,7 @@ class ContextBundle:
 
 
 class HybridRetriever:
-    """BM25 + Dense Vector + RRF retriever over schema tables, metric contracts, and Markdown handbooks."""
+    """BM25 + Vector (Neural API or Offline Subword Hash) + RRF retriever with FK Graph Closure."""
 
     def __init__(
         self,
@@ -166,7 +166,13 @@ class HybridRetriever:
         store: Store | None = None,
     ):
         self.catalog = catalog
-        self.embedder = CachedEmbedder(embedder or FeatureHashEmbedder(), store=store)
+        if embedder is None:
+            syn_groups = [
+                [m["id"], m.get("name", ""), *m.get("aliases", [])]
+                for m in catalog.data.get("metrics", [])
+            ]
+            embedder = FeatureHashEmbedder(synonym_groups=syn_groups)
+        self.embedder = CachedEmbedder(embedder, store=store)
         self.schema_graph = catalog.data.get("schema_graph", {})
 
         # 1. Build table cards

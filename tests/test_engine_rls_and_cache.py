@@ -114,3 +114,38 @@ def test_column_rbac_and_detail_limit_guardrails(sample_warehouse: str):
     # HQ unrestricted principal can still read full columns
     hq_db = Database(sample_warehouse, tenant_scope=TenantScope(), restricted_columns=cat.restricted_columns)
     assert len(hq_db.execute("SELECT customer_zip_code_prefix FROM customers").rows) == 4
+
+
+def test_adversarial_rls_and_column_rbac_bypass_attempts_blocked(sample_warehouse: str):
+    """Red-team regression tests against CTE shadowing, DuckDB whole-row struct projection, and COLUMNS()."""
+    cat = Catalog()
+    sp_db = Database(
+        sample_warehouse,
+        tenant_scope=TenantScope(principal="sp", department="sp", dimension="buyer_state", allowed_values=["SP"]),
+        rls_policies=cat.rls_policies,
+        restricted_columns=cat.restricted_columns,
+    )
+
+    # 1. CTE shadowing base protected table (`WITH orders AS (SELECT * FROM orders) ...`) must be rejected!
+    with pytest.raises(SQLRejected):
+        sp_db.execute("WITH orders AS (SELECT order_id FROM orders) SELECT count(*) FROM orders")
+
+    # 2. Reserved `__rls_` CTE prefix injection must be rejected!
+    with pytest.raises(SQLRejected):
+        sp_db.execute("WITH __rls_orders AS (SELECT 'x' AS order_id) SELECT count(*) FROM orders")
+
+    # 3. DuckDB whole-row struct projection (`SELECT c FROM customers c` / `SELECT customers FROM customers`)
+    with pytest.raises(SQLRejected, match="column_rbac"):
+        sp_db.execute("SELECT c FROM customers c LIMIT 1")
+    with pytest.raises(SQLRejected, match="column_rbac"):
+        sp_db.execute("SELECT CAST(c AS VARCHAR) FROM customers c LIMIT 1")
+    with pytest.raises(SQLRejected, match="column_rbac"):
+        sp_db.execute("SELECT customers FROM customers LIMIT 1")
+
+    # 4. DuckDB dynamic COLUMNS('.*') wildcard expression
+    with pytest.raises(SQLRejected, match="column_rbac"):
+        sp_db.execute("SELECT COLUMNS('.*') FROM customers LIMIT 1")
+
+    # 5. DuckDB `TABLE customers` / `FROM customers` shorthand
+    with pytest.raises(SQLRejected, match="column_rbac"):
+        sp_db.execute("TABLE customers")

@@ -118,3 +118,67 @@ def test_badcase_feedback_flywheel_updates_hybrid_rag(sample_warehouse: str, tmp
         body = "".join(resp.iter_text())
     assert "few_shots_fused" in body
     assert ok_fb.json()["feedback"]["id"] in body
+
+
+def test_signed_auth_strict_mode_anti_poisoning_and_admin_rbac(sample_warehouse: str, tmp_path: Path):
+    """Verify scrypt login, HMAC session enforcement, RAG anti-poisoning gate, CSP headers, and admin RBAC."""
+    strict_app = create_app(
+        database_path=sample_warehouse,
+        state_db_path=str(tmp_path / "strict.sqlite"),
+        require_signed_auth=True,
+    )
+    client = TestClient(strict_app)
+
+    # 1. Index route emits strict Content-Security-Policy & nosniff headers
+    idx = client.get("/")
+    assert idx.status_code == 200
+    assert "Content-Security-Policy" in idx.headers
+    assert idx.headers["X-Content-Type-Options"] == "nosniff"
+
+    # 2. In strict auth mode, spoofed X-Tenant-Principal header without signed session token is rejected (401)
+    unauth = client.post(
+        "/api/v1/query/plan",
+        headers={"X-Tenant-Principal": "hq_analyst"},
+        json={"plan": {"metric": "item_sales", "start": "2018-06-01", "end": "2018-08-01"}},
+    )
+    assert unauth.status_code == 401
+    assert client.post("/api/v1/auth/demo-switch", json={"principal": "hq_analyst"}).status_code == 403
+
+    # 3. Wrong password fails scrypt check; valid scrypt login issues signed token
+    bad_login = client.post("/api/v1/auth/login", json={"username": "sp_manager", "password": "wrong-password"})
+    assert bad_login.status_code == 401
+
+    sp_login = client.post("/api/v1/auth/login", json={"username": "sp_manager", "password": "chatbi-sp-2026"})
+    assert sp_login.status_code == 200
+    sp_token = sp_login.json()["token"]
+    sp_headers = {"Authorization": f"Bearer {sp_token}"}
+
+    # 4. Anti-poisoning gate: regional analyst feedback lands in pending_review, NOT global RAG corpus
+    good_sql = "SELECT SUM(i.price) AS item_sales FROM orders o JOIN order_items i USING (order_id)"
+    fb_resp = client.post(
+        "/api/v1/feedback",
+        headers=sp_headers,
+        json={"question": "区域自定义口径", "corrected_sql": good_sql, "note": "待审样本"},
+    )
+    assert fb_resp.status_code == 200
+    assert fb_resp.json()["feedback"]["status"] == "pending_review"
+    assert fb_resp.json()["few_shot_corpus_size"] == 0
+    fb_id = fb_resp.json()["feedback"]["id"]
+
+    # 5. Non-admin cannot approve feedback, inject global ontology events, or stop daemon
+    assert client.post(f"/api/v1/feedback/{fb_id}/approve", headers=sp_headers).status_code == 403
+    assert client.post(
+        "/api/v1/ontology/events",
+        headers=sp_headers,
+        json={"name": "伪造全局静默", "start": "2018-07-01", "end": "2018-09-01"},
+    ).status_code == 403
+    assert client.post("/api/v1/proactive/daemon", headers=sp_headers, json={"action": "stop"}).status_code == 403
+
+    # 6. Admin login can approve pending feedback into Hybrid RAG corpus
+    hq_client = TestClient(strict_app)
+    hq_login = hq_client.post("/api/v1/auth/login", json={"username": "hq_analyst", "password": "chatbi-hq-2026"})
+    assert hq_login.status_code == 200
+    hq_headers = {"Authorization": f"Bearer {hq_login.json()['token']}"}
+    approved = hq_client.post(f"/api/v1/feedback/{fb_id}/approve", headers=hq_headers)
+    assert approved.status_code == 200
+    assert approved.json()["few_shot_corpus_size"] == 1

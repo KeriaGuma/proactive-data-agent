@@ -109,6 +109,17 @@ def main(argv: list[str] | None = None) -> None:
     p_srv.add_argument("--state-db", default="var/state.sqlite")
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8010)
+    p_srv.add_argument("--watchdog", action="store_true", help="Enable background Proactive Watchdog daemon")
+    p_srv.add_argument("--watchdog-interval", type=int, default=300, help="Watchdog scan interval in seconds")
+
+    p_wd = sub.add_parser("watchdog", help="Run Proactive Data Agent Watchdog (one-shot scan or resident daemon)")
+    p_wd.add_argument("--database", default="var/olist.duckdb")
+    p_wd.add_argument("--state-db", default="var/state.sqlite")
+    p_wd.add_argument("--daemon", action="store_true", help="Run continuously as a resident bot")
+    p_wd.add_argument("--interval", type=int, default=300, help="Scan interval in seconds for daemon mode")
+    p_wd.add_argument("--force", action="store_true", help="Ignore dedup cache and re-evaluate all monitors")
+    p_wd.add_argument("--feishu-webhook", default=None, help="Optional Feishu custom bot webhook URL")
+    p_wd.add_argument("--feishu-secret", default=None, help="Optional Feishu webhook HMAC secret")
 
     args = parser.parse_args(argv)
 
@@ -195,8 +206,40 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.cmd == "serve":
         from chatbi.api.app import create_app
-        app = create_app(database_path=args.database, state_db_path=args.state_db)
+        app = create_app(
+            database_path=args.database,
+            state_db_path=args.state_db,
+            enable_watchdog_daemon=args.watchdog,
+            watchdog_interval_seconds=args.watchdog_interval,
+        )
         uvicorn.run(app, host=args.host, port=args.port)
+        return
+
+    if args.cmd == "watchdog":
+        import time as _time
+        from chatbi.notifications.base import NotificationHub
+        from chatbi.notifications.feishu import FeishuNotifier
+        from chatbi.proactive.scheduler import ProactiveScheduler
+        from chatbi.proactive.sentinel import ProactiveSentinel
+
+        store = Store(args.state_db)
+        hub = NotificationHub(
+            [FeishuNotifier(webhook_url=args.feishu_webhook, webhook_secret=args.feishu_secret)]
+        )
+        sentinel = ProactiveSentinel(database_path=args.database, store=store, hub=hub)
+        if not args.daemon:
+            summary = sentinel.scan_all(trigger="cli_once", force=args.force)
+            print(dumps(summary))
+            return
+        sched = ProactiveScheduler(sentinel, interval_seconds=args.interval)
+        sched.start()
+        print(f"ChatBI Proactive Watchdog daemon started (interval={args.interval}s). Press Ctrl+C to stop.")
+        try:
+            while True:
+                _time.sleep(1)
+        except KeyboardInterrupt:
+            sched.stop()
+            print("Watchdog stopped.")
 
 
 if __name__ == "__main__":

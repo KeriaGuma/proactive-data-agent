@@ -1,0 +1,184 @@
+# Olist 电商轻量级业务本体 (Lightweight Operational Business Ontology)
+# 四层结构：1) 实体与责任归属  2) 指标因果拆解树  3) 业务事件日历(抗告警疲劳)  4) 常驻看护策略
+schema_version: 1
+id: olist-business-ontology-v1
+domain: ecommerce_retail_ops
+currency: BRL
+
+# ── 1. 业务实体与责任归属层 (Entities & Ownership) ──
+entities:
+  - id: buyer_state
+    name: 买家州/区域
+    table: customers
+    key_column: customer_state
+    owner_principal: hq_analyst
+    description: 订单归属的买家所在州，用于区域经营监控与行级权限隔离（AST RLS）。
+    drilldown_children: [category, seller_state]
+    routing:
+      default_channel: feishu_ops_hq
+      overrides:
+        SP: { principal: sp_manager, channel: feishu_ops_sp }
+        RJ: { principal: southeast_lead, channel: feishu_ops_southeast }
+
+  - id: category
+    name: 商品一级类目
+    table: products
+    key_column: product_category_name
+    owner_principal: hq_analyst
+    description: 商品品类维度，用于定位 GMV/商品销售额涨跌的结构性贡献。
+    drilldown_children: [seller_state, buyer_state]
+    routing:
+      default_channel: feishu_ops_merchandising
+
+  - id: seller_state
+    name: 卖家发货州
+    table: sellers
+    key_column: seller_state
+    owner_principal: hq_analyst
+    description: 供给侧发货地区，用于二阶正交下钻识别供给端或履约侧异常。
+    drilldown_children: []
+    routing:
+      default_channel: feishu_ops_supply
+
+# ── 2. 指标因果拆解树层 (Metric Causal Tree) ──
+metric_tree:
+  gmv:
+    name: GMV（含运费成交总额）
+    additivity: additive
+    formula: "item_sales + freight"
+    decomposition: symmetric_two_factor
+    factors: [orders, per_order_gmv]
+    drilldown_order: [buyer_state, category, seller_state]
+    orthogonal_pairs:
+      buyer_state: category
+      category: seller_state
+    playbook_ref: "assets/knowledge/regional_rules.md"
+
+  item_sales:
+    name: 商品销售额（不含运费）
+    additivity: additive
+    formula: "orders * per_order_item_sales"
+    decomposition: symmetric_two_factor
+    factors: [orders, per_order_item_sales]
+    drilldown_order: [category, buyer_state, seller_state]
+    orthogonal_pairs:
+      category: seller_state
+      buyer_state: category
+    playbook_ref: "assets/knowledge/regional_rules.md"
+
+  orders:
+    name: 有效订单量
+    additivity: additive
+    formula: "count(distinct valid_order_id)"
+    decomposition: none
+    factors: []
+    drilldown_order: [buyer_state, category]
+    orthogonal_pairs:
+      buyer_state: category
+    playbook_ref: "assets/knowledge/fulfillment_playbook.md"
+
+  on_time_rate:
+    name: 物流准时率
+    additivity: ratio
+    formula: "on_time_delivered_orders / delivered_orders"
+    decomposition: none
+    factors: []
+    drilldown_order: [buyer_state, seller_state]
+    orthogonal_pairs:
+      buyer_state: seller_state
+    playbook_ref: "assets/knowledge/fulfillment_playbook.md"
+
+# ── 3. 业务事件日历层 (Business Event Calendar · 抗告警疲劳) ──
+# 当监控命中已登记的预期业务事件时，自动降噪归档而非刷屏告警。
+events:
+  - id: evt_black_friday_2017
+    name: 2017 巴西黑五大促及节后回调
+    start: "2017-11-20"
+    end: "2017-12-31"
+    affected_metrics: [gmv, item_sales, orders]
+    affected_scopes: ["*"]
+    expected_direction: both
+    suppress_alert: true
+    note: "黑五大促拉高 11 月基期并导致 12 月自然回调，属于已知季节性波动，无需 P1 告警。"
+
+  - id: evt_carnival_2018
+    name: 2018 巴西狂欢节物流放缓
+    start: "2018-02-09"
+    end: "2018-02-18"
+    affected_metrics: [on_time_rate]
+    affected_scopes: ["RJ", "BA", "SP"]
+    expected_direction: drop
+    suppress_alert: true
+    note: "法定节假日期间干线物流停运，准时率短期下降属于已知节假日影响。"
+
+  - id: evt_aug_2018_sample_cutoff
+    name: 2018 年 8 月底公开样本数据截断
+    start: "2018-08-30"
+    end: "2018-09-01"
+    affected_metrics: [gmv, item_sales, orders]
+    affected_scopes: ["*"]
+    expected_direction: drop
+    suppress_alert: false
+    note: "8 月 30-31 日样本稀疏，需要在报告中显式标注数据完整性边界，但仍保留经营变化观察。"
+
+# ── 4. 常驻主动看护策略层 (Proactive Monitor Policies) ──
+monitors:
+  - id: mon_hq_gmv_mom
+    name: 全站 GMV 月度异动看护
+    metric: gmv
+    principal: hq_analyst
+    before: { start: "2018-07-01", end: "2018-08-01" }
+    after: { start: "2018-08-01", end: "2018-09-01" }
+    direction: drop
+    min_abs_delta: 20000
+    min_pct_change: 0.03
+    p1_pct_change: 0.08
+    min_observed_days: 28
+    auto_rca: true
+    channels: [in_app, feishu]
+    enabled: true
+
+  - id: mon_sp_item_sales_mom
+    name: 圣保罗大区（SP）商品销售额异动看护
+    metric: item_sales
+    principal: sp_manager
+    before: { start: "2018-06-01", end: "2018-07-01" }
+    after: { start: "2018-07-01", end: "2018-08-01" }
+    direction: both
+    min_abs_delta: 10000
+    min_pct_change: 0.02
+    p1_pct_change: 0.10
+    min_observed_days: 28
+    auto_rca: true
+    channels: [in_app, feishu]
+    enabled: true
+
+  - id: mon_hq_black_friday_suppressed
+    name: 2017 年 12 月黑五后 GMV 回调（事件降噪演示）
+    metric: gmv
+    principal: hq_analyst
+    before: { start: "2017-11-01", end: "2017-12-01" }
+    after: { start: "2017-12-01", end: "2018-01-01" }
+    direction: drop
+    min_abs_delta: 50000
+    min_pct_change: 0.05
+    p1_pct_change: 0.15
+    min_observed_days: 28
+    auto_rca: true
+    channels: [in_app, feishu]
+    enabled: true
+
+  - id: mon_southeast_gmv_mom
+    name: 东南大区（SP+RJ）GMV 异动看护
+    metric: gmv
+    principal: southeast_lead
+    before: { start: "2018-07-01", end: "2018-08-01" }
+    after: { start: "2018-08-01", end: "2018-09-01" }
+    direction: both
+    min_abs_delta: 10000
+    min_pct_change: 0.02
+    p1_pct_change: 0.08
+    min_observed_days: 28
+    auto_rca: true
+    channels: [in_app, feishu]
+    enabled: true

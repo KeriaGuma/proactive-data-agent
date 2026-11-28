@@ -45,6 +45,37 @@ def test_chasm_trap_fanout_rejected_on_flat_and_unaggregated_cte():
     res2 = inspect_sql_semantics(bad_cte, "统计总额", schema, catalog=cat)
     assert any(c["name"] == "join_fanout" and c["status"] == "failed" for c in res2)
 
+    # 2b. Plain SELECT DISTINCT * on a 1:N table does NOT deduplicate to order_id grain -> still caught!
+    bad_distinct_cte = """
+        WITH distinct_items AS (
+            SELECT DISTINCT order_id, order_item_id, price FROM order_items
+        )
+        SELECT SUM(di.price + p.payment_value)
+        FROM distinct_items di
+        JOIN order_payments p ON p.order_id = di.order_id
+    """
+    res2b = inspect_sql_semantics(bad_distinct_cte, "统计总额", schema, catalog=cat)
+    assert any(c["name"] == "join_fanout" and c["status"] == "failed" for c in res2b)
+
+    # 2c. DISTINCT ON (order_id) genuinely deduplicates to 1 row per order_id -> passes!
+    good_distinct_on = """
+        WITH latest_review AS (
+            SELECT DISTINCT ON (order_id) order_id, review_score
+            FROM order_reviews
+            ORDER BY order_id, review_creation_date DESC
+        ),
+        item_agg AS (
+            SELECT order_id, SUM(price) AS item_total FROM order_items GROUP BY order_id
+        )
+        SELECT AVG(lr.review_score), SUM(ia.item_total)
+        FROM orders o
+        JOIN latest_review lr ON lr.order_id = o.order_id
+        JOIN item_agg ia ON ia.order_id = o.order_id
+        WHERE o.order_status NOT IN ('canceled', 'unavailable')
+    """
+    res2c = inspect_sql_semantics(good_distinct_on, "统计有效订单评分与商品额", schema, catalog=cat)
+    assert any(c["name"] == "join_fanout" and c["status"] == "passed" for c in res2c)
+
     # 3. Pre-aggregating both 1:N facts to order_id grain in CTEs -> safely passes!
     good_cte = """
         WITH item_agg AS (
