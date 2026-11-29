@@ -18,6 +18,8 @@ _HEADER_TEMPLATES = {
     ("business_anomaly", "P1"): "red",
     ("business_anomaly", "P2"): "orange",
     ("business_anomaly", "P3"): "yellow",
+    ("masked_subspace_anomaly", "P1"): "purple",
+    ("masked_subspace_anomaly", "P2"): "orange",
     ("data_quality", "P1"): "blue",
     ("data_quality", "P2"): "blue",
     ("suppressed_digest", "INFO"): "grey",
@@ -92,6 +94,20 @@ def build_feishu_card(
             )
         elements.append({"tag": "markdown", "content": "\n".join(lines)})
 
+    if alert.deep_research:
+        dr = alert.deep_research
+        act_lines = "\n".join(f"  {idx+1}. {act}" for idx, act in enumerate((dr.get("recommended_actions") or [])[:3]))
+        elements.append(
+            {
+                "tag": "markdown",
+                "content": (
+                    f"**🧠 AI 深度研究结论（跨指标 + 非结构化评价融合 · `{dr.get('mode', '')}`）**\n"
+                    f"{dr.get('executive_conclusion', '')}\n"
+                    + (f"**💡 推荐行动**：\n{act_lines}" if act_lines else "")
+                ),
+            }
+        )
+
     if alert.suppressed_by:
         ev_names = "、".join(e.get("name", "") for e in alert.suppressed_by)
         elements.append(
@@ -101,7 +117,7 @@ def build_feishu_card(
             }
         )
 
-    # Auditability footer & Workbench deep-link
+    # Auditability footer, bidirectional Feishu callback buttons & Workbench deep-link
     elements.extend(
         [
             {"tag": "hr"},
@@ -111,7 +127,7 @@ def build_feishu_card(
                     {
                         "tag": "plain_text",
                         "content": (
-                            f"审计凭证 | AST 护栏: {audit.get('ast_guardrail', 'PASSED')} | "
+                            f"审计凭证 | 状态: {alert.status} | AST 护栏: {audit.get('ast_guardrail', 'PASSED')} | "
                             f"语义哈希: {str(audit.get('semantic_hash', ''))[:10]} | "
                             f"路由群组: {target_channel or 'default'} | "
                             f"Alert ID: {alert.id}"
@@ -124,10 +140,28 @@ def build_feishu_card(
                 "actions": [
                     {
                         "tag": "button",
-                        "text": {"tag": "plain_text", "content": "查看 SQL 证据与归因详情"},
+                        "text": {"tag": "plain_text", "content": "🔬 深度研究归因"},
                         "type": "primary",
+                        "value": {"alert_id": alert.id, "action": "deep_research", "principal": alert.principal},
+                    },
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "✓ 确认跟进"},
+                        "type": "default",
+                        "value": {"alert_id": alert.id, "action": "acknowledge", "principal": alert.principal},
+                    },
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "🛡️ 标为已知事件"},
+                        "type": "default",
+                        "value": {"alert_id": alert.id, "action": "false_positive", "principal": alert.principal},
+                    },
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "打开工作台深潜"},
+                        "type": "default",
                         "url": f"{workbench_base_url.rstrip('/')}/?tab=proactive&alert_id={alert.id}",
-                    }
+                    },
                 ],
             },
         ]
@@ -143,6 +177,73 @@ def build_feishu_card(
                     "tag": "plain_text",
                     "content": f"[{alert.severity}] {alert.title}",
                 },
+            },
+            "elements": elements,
+        },
+    }
+
+
+def build_feishu_briefing_card(
+    report: dict[str, Any],
+    *,
+    share_scope: str = "executive",
+    workbench_base_url: str = "http://127.0.0.1:8010",
+) -> dict[str, Any]:
+    """Render an Executive Business Briefing as a Feishu Interactive Card supporting Dual Share Scope."""
+    kpis = report.get("kpi_scorecard") or []
+    kpi_lines = [f"- **{k['label']}**：`{k['after_display']}`（环比 **{k['delta_pct_display']}**）" for k in kpis[:6]]
+    actions = report.get("recommended_actions") or []
+    act_lines = [f"{i+1}. {a}" for i, a in enumerate(actions[:3])]
+
+    elements: list[dict[str, Any]] = [
+        {
+            "tag": "markdown",
+            "content": (
+                f"**报告范围**：`{report.get('principal_display', report.get('principal'))}` · **周期**：`{report.get('period_label')}`\n"
+                f"**分享粒度**：`{'仅管理层结论 (Executive)' if share_scope == 'executive' else '含 AI 推理轨迹与 SQL 凭证 (Full Trace)'}`\n\n"
+                f"**📌 经营综述**\n{report.get('executive_summary', '')}"
+            ),
+        },
+        {"tag": "hr"},
+        {"tag": "markdown", "content": "**📊 核心指标矩阵**\n" + "\n".join(kpi_lines)},
+    ]
+    if act_lines:
+        elements.append({"tag": "markdown", "content": "**🎯 下周期行动建议**\n" + "\n".join(act_lines)})
+
+    if share_scope == "full_trace" and report.get("sql_audit_trail"):
+        sql_cnt = len(report["sql_audit_trail"])
+        trace_lines = "\n".join(f"- {step}" for step in (report.get("execution_trace") or []))
+        elements.append(
+            {
+                "tag": "markdown",
+                "content": f"**🔍 AI 执行计划与 SQL 审计轨迹（共核验 {sql_cnt} 条 AST RLS 查询）**\n{trace_lines}",
+            }
+        )
+
+    rid = report.get("id", "")
+    elements.extend(
+        [
+            {"tag": "hr"},
+            {
+                "tag": "action",
+                "actions": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "在工作台查看完整报告"},
+                        "type": "primary",
+                        "url": f"{workbench_base_url.rstrip('/')}/?tab=briefing&report_id={rid}&scope={share_scope}",
+                    }
+                ],
+            },
+        ]
+    )
+    return {
+        "msg_type": "interactive",
+        "card": {
+            "config": {"wide_screen_mode": True, "enable_forward": True},
+            "header": {
+                "template": "wathet",
+                "title": {"tag": "plain_text", "content": f"📊 {report.get('title', '智能经营洞察报告')}"},
             },
             "elements": elements,
         },

@@ -132,6 +132,34 @@ class Store:
                     created REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_outbox_created ON notification_outbox(created DESC);
+                CREATE TABLE IF NOT EXISTS executive_briefings(
+                    id TEXT PRIMARY KEY,
+                    principal TEXT NOT NULL,
+                    period_label TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    created REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_briefings_created ON executive_briefings(principal, created DESC);
+                CREATE TABLE IF NOT EXISTS briefing_subscriptions(
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    principal TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    created REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS feishu_threads(
+                    thread_id TEXT PRIMARY KEY,
+                    alert_id TEXT,
+                    report_id TEXT,
+                    principal TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    context TEXT NOT NULL,
+                    updated REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS feishu_processed_events(
+                    event_id TEXT PRIMARY KEY,
+                    created REAL NOT NULL
+                );
                 """
             )
 
@@ -463,3 +491,121 @@ class Store:
                 params,
             ).fetchall()
         return [json.loads(r[0]) for r in rows]
+
+    # ── Executive Briefings, Subscriptions & Feishu Thread Context ──
+
+    def save_briefing(self, report: dict) -> dict:
+        with self.connect() as c:
+            c.execute(
+                "INSERT INTO executive_briefings(id, principal, period_label, payload, created) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
+                (
+                    report["id"],
+                    report["principal"],
+                    report["period_label"],
+                    dumps(report),
+                    report["created"],
+                ),
+            )
+        return report
+
+    def get_briefing(self, report_id: str) -> dict | None:
+        with self.connect() as c:
+            row = c.execute("SELECT payload FROM executive_briefings WHERE id=?", (report_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def list_briefings(self, *, principal: str | None = None, limit: int = 30) -> list[dict]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if principal and principal != "hq_analyst":
+            clauses.append("principal=?")
+            params.append(principal)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        with self.connect() as c:
+            rows = c.execute(
+                f"SELECT payload FROM executive_briefings {where} ORDER BY created DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [json.loads(r[0]) for r in rows]
+
+    def save_subscription(self, sub: dict) -> dict:
+        with self.connect() as c:
+            c.execute(
+                "INSERT INTO briefing_subscriptions(id, name, principal, payload, created) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, payload=excluded.payload",
+                (sub["id"], sub["name"], sub["principal"], dumps(sub), sub["created"]),
+            )
+        return sub
+
+    def list_subscriptions(self, *, principal: str | None = None) -> list[dict]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if principal and principal != "hq_analyst":
+            clauses.append("principal=?")
+            params.append(principal)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.connect() as c:
+            rows = c.execute(
+                f"SELECT payload FROM briefing_subscriptions {where} ORDER BY created DESC",
+                params,
+            ).fetchall()
+        return [json.loads(r[0]) for r in rows]
+
+    def bind_feishu_thread(
+        self,
+        *,
+        thread_id: str,
+        principal: str,
+        session_id: str,
+        context: dict,
+        alert_id: str | None = None,
+        report_id: str | None = None,
+    ) -> dict:
+        now = time.time()
+        with self.connect() as c:
+            c.execute(
+                "INSERT INTO feishu_threads(thread_id, alert_id, report_id, principal, session_id, context, updated) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET "
+                "context=excluded.context, updated=excluded.updated",
+                (thread_id, alert_id, report_id, principal, session_id, dumps(context), now),
+            )
+        return {
+            "thread_id": thread_id,
+            "alert_id": alert_id,
+            "report_id": report_id,
+            "principal": principal,
+            "session_id": session_id,
+            "context": context,
+            "updated": now,
+        }
+
+    def get_feishu_thread(self, thread_id: str) -> dict | None:
+        with self.connect() as c:
+            row = c.execute(
+                "SELECT thread_id, alert_id, report_id, principal, session_id, context, updated "
+                "FROM feishu_threads WHERE thread_id=?",
+                (thread_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "thread_id": row[0],
+            "alert_id": row[1],
+            "report_id": row[2],
+            "principal": row[3],
+            "session_id": row[4],
+            "context": json.loads(row[5]),
+            "updated": row[6],
+        }
+
+    def mark_feishu_event_seen(self, event_id: str) -> bool:
+        """Return True if event_id is new and recorded; False if already processed."""
+        if not event_id:
+            return True
+        with self.connect() as c:
+            cur = c.execute(
+                "INSERT OR IGNORE INTO feishu_processed_events(event_id, created) VALUES(?,?)",
+                (event_id, time.time()),
+            )
+            return cur.rowcount == 1

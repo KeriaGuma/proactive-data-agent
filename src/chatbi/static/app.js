@@ -5,6 +5,16 @@
   let chartInstance = null;
   let sessionToken = null;
   let currentRole = "admin";
+  let activeChatGoal = null;
+
+  let feishuRawMode = false;
+  let currentFeishuPayload = null;
+  let currentFeishuAlertId = null;
+  let currentFeishuThreadId = null;
+
+  let currentBriefingId = null;
+  let currentShareScope = "executive";
+  let alertsCache = [];
 
   const principalSelect = document.getElementById("principalSelect");
   const modeSelect = document.getElementById("modeSelect");
@@ -25,11 +35,15 @@
   const skillList = document.getElementById("skillList");
   const chatForm = document.getElementById("chatForm");
   const messageInput = document.getElementById("messageInput");
+  const chatContextBanner = document.getElementById("chatContextBanner");
 
   const tabProactive = document.getElementById("tabProactive");
+  const tabBriefing = document.getElementById("tabBriefing");
   const tabChat = document.getElementById("tabChat");
   const proactiveView = document.getElementById("proactiveView");
+  const briefingView = document.getElementById("briefingView");
   const chatView = document.getElementById("chatView");
+
   const openAlertBadge = document.getElementById("openAlertBadge");
   const daemonStatusBadge = document.getElementById("daemonStatusBadge");
   const feishuModeBadge = document.getElementById("feishuModeBadge");
@@ -39,7 +53,23 @@
   const toggleDaemonBtn = document.getElementById("toggleDaemonBtn");
   const alertsFeed = document.getElementById("alertsFeed");
   const feishuPreviewBox = document.getElementById("feishuPreviewBox");
+  const feishuToastBanner = document.getElementById("feishuToastBanner");
+  const toggleFeishuRawBtn = document.getElementById("toggleFeishuRawBtn");
+  const feishuThreadPanel = document.getElementById("feishuThreadPanel");
+  const feishuThreadMessages = document.getElementById("feishuThreadMessages");
+  const feishuThreadForm = document.getElementById("feishuThreadForm");
+  const feishuThreadInput = document.getElementById("feishuThreadInput");
   const ontologyView = document.getElementById("ontologyView");
+
+  const briefingWindowSelect = document.getElementById("briefingWindowSelect");
+  const scopeExecBtn = document.getElementById("scopeExecBtn");
+  const scopeTraceBtn = document.getElementById("scopeTraceBtn");
+  const genBriefingBtn = document.getElementById("genBriefingBtn");
+  const subBriefingBtn = document.getElementById("subBriefingBtn");
+  const briefingCanvas = document.getElementById("briefingCanvas");
+  const briefingHistoryList = document.getElementById("briefingHistoryList");
+  const subscriptionList = document.getElementById("subscriptionList");
+
   let daemonRunning = false;
 
   function esc(val) {
@@ -78,6 +108,24 @@
       sessionToken = null;
     }
   }
+
+  function switchTab(name) {
+    proactiveView.style.display = name === "proactive" ? "grid" : "none";
+    briefingView.style.display = name === "briefing" ? "grid" : "none";
+    chatView.style.display = name === "chat" ? "grid" : "none";
+    tabProactive.classList.toggle("active", name === "proactive");
+    tabBriefing.classList.toggle("active", name === "briefing");
+    tabChat.classList.toggle("active", name === "chat");
+  }
+  tabProactive.addEventListener("click", () => switchTab("proactive"));
+  tabBriefing.addEventListener("click", () => {
+    switchTab("briefing");
+    refreshBriefingsList();
+    refreshSubscriptions();
+  });
+  tabChat.addEventListener("click", () => switchTab("chat"));
+
+  // ── Skills & Interactive Chat ──
 
   async function refreshSkills() {
     const res = await fetch("/api/v1/skills", { headers: authHeaders() });
@@ -160,6 +208,9 @@
     }
     const isTime = /month|date|day|quarter|year/i.test(columns[0]);
     if (window.echarts) {
+      if (chartInstance) {
+        chartInstance.dispose();
+      }
       chartBox.replaceChildren();
       chartBox.style.height = "220px";
       chartInstance = window.echarts.init(chartBox);
@@ -273,9 +324,16 @@
       .join("");
   }
 
+  function clearChatContextBanner() {
+    activeChatGoal = null;
+    chatContextBanner.style.display = "none";
+    chatContextBanner.replaceChildren();
+  }
+
   document.getElementById("newSessionBtn").addEventListener("click", () => {
     sessionId = "sess_" + Math.random().toString(36).slice(2, 10);
     pendingClarificationId = null;
+    clearChatContextBanner();
     timeline.replaceChildren();
     traceList.replaceChildren();
     artifactView.textContent = "已切换新会话";
@@ -297,6 +355,9 @@
       mode: modeSelect.value,
       clarification_id: pendingClarificationId,
     };
+    if (activeChatGoal) {
+      payload.goal = activeChatGoal;
+    }
     pendingClarificationId = null;
 
     const resp = await fetch("/api/v1/chat/stream", {
@@ -348,6 +409,7 @@
           pendingClarificationId = d.id;
           appendMessage("agent", `<strong>需确认口径 [${esc(d.term)}]：</strong> ${esc(d.question)}`);
         } else if (evName === "completed") {
+          clearChatContextBanner();
           renderCitations(d.rag_citations || []);
           if (d.kind === "investigation_report") {
             const ov = d.report.overview || {};
@@ -378,15 +440,7 @@
     }
   });
 
-  function switchTab(name) {
-    const isPro = name === "proactive";
-    proactiveView.style.display = isPro ? "grid" : "none";
-    chatView.style.display = isPro ? "none" : "grid";
-    tabProactive.classList.toggle("active", isPro);
-    tabChat.classList.toggle("active", !isPro);
-  }
-  tabProactive.addEventListener("click", () => switchTab("proactive"));
-  tabChat.addEventListener("click", () => switchTab("chat"));
+  // ── Ontology & Bidirectional Feishu Sandbox ──
 
   async function refreshOntology() {
     const res = await fetch("/api/v1/ontology", { headers: authHeaders() });
@@ -399,7 +453,7 @@
       .map((ev) => `<div>• <strong>${esc(ev.name)}</strong> (${esc(ev.start)}~${esc(ev.end)}) [${ev.suppress_alert ? "降噪" : "标注"} · ${esc(ev.source)}]</div>`)
       .join("");
     const monitors = (ont.monitors || [])
-      .map((m) => `<div>• <strong>${esc(m.name)}</strong> (${esc(m.metric)} · ${esc(m.principal)})</div>`)
+      .map((m) => `<div>• <strong>${esc(m.name)}</strong> (<code>${esc(m.metric)}</code> · ${esc(m.window_policy || "static")}${m.subspace_spotlight ? " · 暗雷扫描" : ""})</div>`)
       .join("");
     ontologyView.innerHTML = `
       <div class="ont-section"><h5>1. 实体与路由 (${(ont.entities || []).length})</h5><div>${entities}</div></div>
@@ -409,22 +463,281 @@
     `;
   }
 
+  function showToast(msg) {
+    feishuToastBanner.textContent = `✓ 飞书回调响应：${msg}`;
+    feishuToastBanner.style.display = "block";
+    setTimeout(() => {
+      feishuToastBanner.style.display = "none";
+    }, 4500);
+  }
+
+  function renderFeishuPayload() {
+    if (!currentFeishuPayload) {
+      feishuPreviewBox.textContent = "点击左侧告警卡片上的“📨 飞书交互”即可在此体验飞书卡片按钮原地回调与告警线程 @DataAgent 追问";
+      return;
+    }
+    if (feishuRawMode) {
+      feishuPreviewBox.innerHTML = `<pre class="sql-box">${esc(JSON.stringify(currentFeishuPayload, null, 2))}</pre>`;
+      return;
+    }
+    const card = currentFeishuPayload.card || currentFeishuPayload;
+    const hdr = card.header || {};
+    const tpl = hdr.template || "blue";
+    const title = (hdr.title && hdr.title.content) || "飞书交互卡片";
+    const elems = card.elements || [];
+
+    const bodyParts = [];
+    const actionBtns = [];
+    for (const el of elems) {
+      if (el.tag === "markdown") {
+        bodyParts.push(`<div>${esc(el.content)}</div>`);
+      } else if (el.tag === "note") {
+        const noteTxt = (el.elements || []).map((n) => esc(n.content || "")).join(" ");
+        bodyParts.push(`<div class="muted-text" style="border-top:1px solid #334155;padding-top:6px">${noteTxt}</div>`);
+      } else if (el.tag === "action") {
+        for (const act of el.actions || []) {
+          const label = (act.text && act.text.content) || "操作";
+          if (act.value) {
+            actionBtns.push(
+              `<button type="button" class="${act.type === "primary" ? "btn-primary" : "btn-secondary"}" data-fs-val="${esc(JSON.stringify(act.value))}">${esc(label)}</button>`
+            );
+          } else if (act.url) {
+            actionBtns.push(`<a href="${esc(act.url)}" class="btn-secondary" style="text-decoration:none;font-size:11px;padding:5px 10px">${esc(label)} ↗</a>`);
+          }
+        }
+      }
+    }
+    feishuPreviewBox.innerHTML = `
+      <div class="feishu-sim-card">
+        <div class="feishu-sim-hdr tpl-${esc(tpl)}">${esc(title)}</div>
+        <div class="feishu-sim-body">${bodyParts.join("")}</div>
+        ${actionBtns.length ? `<div class="feishu-sim-actions">${actionBtns.join("")}</div>` : ""}
+      </div>
+    `;
+
+    feishuPreviewBox.querySelectorAll("button[data-fs-val]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const valObj = JSON.parse(btn.getAttribute("data-fs-val"));
+        btn.disabled = true;
+        btn.textContent = "回调处理中...";
+        const res = await fetch("/api/v1/integrations/feishu/card-action", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({ action: { value: valObj } }),
+        });
+        const out = await res.json();
+        if (!res.ok) {
+          alert(`飞书卡片回调失败: ${out.detail || res.status}`);
+          btn.disabled = false;
+          return;
+        }
+        if (out.toast && out.toast.content) showToast(out.toast.content);
+        if (out.card) {
+          currentFeishuPayload = { msg_type: "interactive", card: out.card };
+          renderFeishuPayload();
+        }
+        await refreshProactive();
+        await refreshOntology();
+      });
+    });
+  }
+
+  toggleFeishuRawBtn.addEventListener("click", () => {
+    feishuRawMode = !feishuRawMode;
+    toggleFeishuRawBtn.classList.toggle("active", feishuRawMode);
+    toggleFeishuRawBtn.textContent = feishuRawMode ? "💬 切换可视化卡片" : "{ } 切换原始 JSON";
+    renderFeishuPayload();
+  });
+
   async function showFeishuCard(alertId) {
-    feishuPreviewBox.textContent = "加载飞书卡片中...";
+    currentFeishuAlertId = alertId;
+    currentFeishuThreadId = `thr_${alertId}`;
+    feishuThreadMessages.replaceChildren();
+    feishuThreadPanel.style.display = "flex";
+    feishuPreviewBox.textContent = "加载飞书交互卡片中...";
     const res = await fetch(`/api/v1/proactive/outbox?alert_id=${encodeURIComponent(alertId)}`, { headers: authHeaders() });
     const data = await res.json();
     const feishuRec = (data.receipts || []).find((r) => r.channel === "feishu") || (data.receipts || [])[0];
-    if (!feishuRec) {
-      feishuPreviewBox.textContent = "该告警（如已降噪静默项）未发送飞书卡片，可点击告警上的“重新推送飞书”生成预览。";
+    if (!feishuRec || !feishuRec.payload || !feishuRec.payload.card) {
+      feishuPreviewBox.textContent = "该告警（如已降噪静默项）默认未推送飞书，可点击卡片上的“↗ 重推飞书”生成交互卡片，或直接在下方线程追问。";
+      currentFeishuPayload = null;
       return;
     }
-    feishuPreviewBox.innerHTML = `
-      <div style="margin-bottom:6px"><strong>渠道</strong>: ${esc(feishuRec.channel)} · <strong>模式</strong>: ${esc(feishuRec.mode)} · <strong>状态</strong>: ${esc(feishuRec.status)} · <strong>目标</strong>: ${esc(feishuRec.target)}</div>
-      <pre class="sql-box">${esc(JSON.stringify(feishuRec.payload, null, 2))}</pre>
+    currentFeishuPayload = feishuRec.payload;
+    renderFeishuPayload();
+  }
+
+  feishuThreadForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const q = feishuThreadInput.value.trim();
+    if (!q) return;
+    feishuThreadInput.value = "";
+    const userDiv = document.createElement("div");
+    userDiv.className = "muted-text";
+    userDiv.textContent = `👤 群成员追问：${q}`;
+    feishuThreadMessages.appendChild(userDiv);
+
+    const pendingDiv = document.createElement("div");
+    pendingDiv.className = "feishu-thread-reply";
+    pendingDiv.textContent = "🤖 Data Agent 正在继承告警上下文与租户 RLS 查询数仓...";
+    feishuThreadMessages.appendChild(pendingDiv);
+    feishuThreadMessages.scrollTop = feishuThreadMessages.scrollHeight;
+
+    const res = await fetch("/api/v1/integrations/feishu/thread-ask", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({
+        question: q,
+        thread_id: currentFeishuThreadId,
+        alert_id: currentFeishuAlertId,
+      }),
+    });
+    const out = await res.json();
+    if (!res.ok) {
+      pendingDiv.innerHTML = `<span style="color:#f87171">追问失败: ${esc(out.detail || res.status)}</span>`;
+      return;
+    }
+    currentFeishuThreadId = out.thread_id;
+    pendingDiv.innerHTML = `
+      <div><strong>🤖 Data Agent</strong> <span class="muted-text">[RLS: ${esc(out.principal)} · ${esc(out.mode)}]</span></div>
+      <div style="margin-top:4px">${esc(out.answer_text)}</div>
+      ${renderTable(out.columns, out.rows)}
+    `;
+    feishuThreadMessages.scrollTop = feishuThreadMessages.scrollHeight;
+  });
+
+  // ── Proactive Alerts, Deep Research & Jump-to-Chat ──
+
+  function renderDeepResearchBlock(dr) {
+    if (!dr) return "";
+    const corrChips = (dr.correlated_metrics || [])
+      .map((m) => `<span class="dr-chip">${esc(m.name)}: <strong>${esc(m.pct_display)}</strong></span>`)
+      .join("");
+    const rev = dr.unstructured_signals || {};
+    const topics = ((rev.after || {}).top_complaint_topics || [])
+      .map((t) => `<span class="dr-chip" style="border-color:#f87171">🗣️ ${esc(t.label)} (${esc(t.share_of_low_score_pct)}%)</span>`)
+      .join("");
+    const acts = (dr.recommended_actions || [])
+      .map((a, idx) => `<div>${idx + 1}. ${esc(a)}</div>`)
+      .join("");
+    const cites = (dr.playbook_citations || [])
+      .map((c) => `<code>${esc(c.chunk_id)}</code> (${esc(c.heading)})`)
+      .join(" · ");
+    return `
+      <div class="deep-research-box">
+        <div><strong>🧠 Plan+ReAct 跨指标与非结构化评价融合结论</strong> <span class="muted-text">[${esc(dr.mode)} · ${esc(dr.elapsed_ms)}ms]</span></div>
+        <div style="margin-top:4px">${esc(dr.executive_conclusion)}</div>
+        ${corrChips || topics ? `<div class="dr-chips">${corrChips}${topics}</div>` : ""}
+        ${acts ? `<div style="margin-top:6px"><strong>💡 推荐运营动作：</strong>${acts}</div>` : ""}
+        ${cites ? `<div class="muted-text" style="margin-top:4px">📚 规则溯源：${cites}</div>` : ""}
+      </div>
     `;
   }
 
-  async function actOnAlert(alertId, action) {
+  function renderAlertCard(a) {
+    const rca = a.rca || {};
+    const snap = a.metrics_snapshot || {};
+    const tf = rca.two_factor;
+    const drivers = rca.top_drivers || [];
+    const second = rca.second_order_drivers || [];
+    const audit = a.audit || {};
+    const zb = snap.zscore_baseline;
+    const winTag = snap.window_policy && snap.window_policy !== "static" ? `<span class="status-pill status-info">${esc(snap.window_policy)}</span>` : "";
+    const zTag = zb ? `<span class="status-pill status-idle">Z=${esc(zb.z_score)}σ</span>` : "";
+
+    let rcaHtml = "";
+    if (tf || drivers.length) {
+      const tfLine = tf
+        ? `<div><strong>两因素分解</strong>：订单量贡献 <code>${esc(tf.orders_effect)}</code> · 单均贡献 <code>${esc(tf.per_order_effect)}</code></div>`
+        : "";
+      const dLines = drivers
+        .slice(0, 3)
+        .map((d) => `<div>• <code>${esc(d.dimension)}=${esc(d.key)}</code>：变动 <strong>${esc(d.delta)}</strong>（幅度/占比 ${esc(d.contribution_pct)}）</div>`)
+        .join("");
+      const sLine = second.length
+        ? `<div style="color:#38bdf8">↳ 二阶正交下钻：<code>${esc(second[0].parent_filter)} → ${esc(second[0].dimension)}=${esc(second[0].key)}</code>（${esc(second[0].delta)}）</div>`
+        : "";
+      rcaHtml = `<div class="alert-rca">${tfLine}${dLines}${sLine}</div>`;
+    }
+    const supHtml = (a.suppressed_by || []).length
+      ? `<div class="muted-text">🛡️ 已命中业务本体事件：${a.suppressed_by.map((e) => esc(e.name)).join("、")}（静默归档，不刷屏飞书）</div>`
+      : "";
+    const sevClass = a.alert_type === "masked_subspace_anomaly" ? "SUBSPACE" : (["P1", "P2", "P3", "INFO"].includes(a.severity) ? a.severity : "INFO");
+    return `
+      <div id="card-${esc(a.id)}" class="alert-card sev-${sevClass}">
+        <div class="alert-head">
+          <strong>${esc(a.title)}</strong>
+          <div class="alert-badges">
+            ${winTag}
+            ${zTag}
+            <span class="status-pill status-info">${esc(a.severity)}</span>
+            <span class="status-pill status-idle">${esc(a.alert_type)}</span>
+            <span class="status-pill ${a.status === "open" ? "status-ok" : "status-idle"}">${esc(a.status)}</span>
+          </div>
+        </div>
+        <div class="alert-meta">${esc(a.summary)}</div>
+        ${supHtml}
+        ${rcaHtml}
+        ${renderDeepResearchBlock(a.deep_research)}
+        <div class="muted-text">审计：AST 护栏 ${esc(audit.ast_guardrail || "PASSED")} · RLS <code>${esc(a.principal)}</code> · ID <code>${esc(a.id)}</code></div>
+        <div class="alert-actions">
+          <button type="button" class="btn-primary" data-alert-id="${esc(a.id)}" data-act="deep_research">🔬 AI 深度研究</button>
+          <button type="button" class="btn-secondary" data-alert-id="${esc(a.id)}" data-act="jump_chat">💬 转入对话追问</button>
+          <button type="button" class="btn-secondary" data-alert-id="${esc(a.id)}" data-act="feishu">📨 飞书交互</button>
+          <button type="button" class="btn-secondary" data-alert-id="${esc(a.id)}" data-act="acknowledge">✓ 确认跟进</button>
+          <button type="button" class="btn-secondary" data-alert-id="${esc(a.id)}" data-act="resolve">✅ 结案</button>
+          <button type="button" class="btn-secondary" data-alert-id="${esc(a.id)}" data-act="false_positive">🛡️ 标为已知事件</button>
+          <button type="button" class="btn-secondary" data-alert-id="${esc(a.id)}" data-act="repush_feishu">↗ 重推飞书</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function jumpAlertToChat(alertId) {
+    const target = alertsCache.find((x) => x.id === alertId);
+    if (!target) return;
+    sessionId = "sess_" + Math.random().toString(36).slice(2, 10);
+    activeChatGoal = {
+      metric: target.metric,
+      before: target.before,
+      after: target.after,
+      mode: "investigate",
+    };
+    modeSelect.value = "investigate";
+    switchTab("chat");
+    chatContextBanner.style.display = "flex";
+    chatContextBanner.innerHTML = `<span>🔗 已挂载告警深潜上下文：<strong>${esc(target.title)}</strong>（${esc(target.before.start)}~${esc(target.after.end)}）</span>`;
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn-tiny";
+    cancelBtn.textContent = "解除绑定";
+    cancelBtn.addEventListener("click", clearChatContextBanner);
+    chatContextBanner.appendChild(cancelBtn);
+    messageInput.value = `请针对告警「${target.monitor_name}」（${target.before.start}~${target.after.end}）进一步拆解二阶根因与业务影响。`;
+    messageInput.focus();
+  }
+
+  async function actOnAlert(alertId, action, triggerBtn) {
+    if (action === "deep_research") {
+      if (triggerBtn) {
+        triggerBtn.disabled = true;
+        triggerBtn.textContent = "🔬 深度研究中...";
+      }
+      const res = await fetch(`/api/v1/proactive/alerts/${encodeURIComponent(alertId)}/deep-research`, {
+        method: "POST",
+        headers: authHeaders(),
+      });
+      const out = await res.json();
+      if (!res.ok) {
+        alert(`深度研究执行失败: ${out.detail || res.status}`);
+      }
+      await refreshProactive();
+      if (currentFeishuAlertId === alertId) {
+        await actOnAlert(alertId, "repush_feishu");
+      }
+      return;
+    }
+
     const payload = { action };
     if (action === "false_positive") {
       const evName = window.prompt("输入已知业务事件名称（将自动写入业务本体，后续同类波动自动降噪）：", "人工确认已知经营波动");
@@ -449,55 +762,6 @@
     await refreshOntology();
   }
 
-  function renderAlertCard(a) {
-    const rca = a.rca || {};
-    const tf = rca.two_factor;
-    const drivers = rca.top_drivers || [];
-    const second = rca.second_order_drivers || [];
-    const audit = a.audit || {};
-    let rcaHtml = "";
-    if (tf || drivers.length) {
-      const tfLine = tf
-        ? `<div><strong>两因素分解</strong>：订单量贡献 <code>${esc(tf.orders_effect)}</code> · 单均贡献 <code>${esc(tf.per_order_effect)}</code></div>`
-        : "";
-      const dLines = drivers
-        .slice(0, 3)
-        .map((d) => `<div>• <code>${esc(d.dimension)}=${esc(d.key)}</code>：变动 <strong>${esc(d.delta)}</strong>（占比 ${esc(d.contribution_pct)}）</div>`)
-        .join("");
-      const sLine = second.length
-        ? `<div style="color:#38bdf8">↳ 二阶正交下钻：<code>${esc(second[0].parent_filter)} → ${esc(second[0].dimension)}=${esc(second[0].key)}</code>（${esc(second[0].delta)}）</div>`
-        : "";
-      rcaHtml = `<div class="alert-rca">${tfLine}${dLines}${sLine}</div>`;
-    }
-    const supHtml = (a.suppressed_by || []).length
-      ? `<div class="muted-text">🛡️ 已命中业务本体事件：${a.suppressed_by.map((e) => esc(e.name)).join("、")}（静默归档，不刷屏飞书）</div>`
-      : "";
-    const sevClass = ["P1", "P2", "P3", "INFO"].includes(a.severity) ? a.severity : "INFO";
-    return `
-      <div class="alert-card sev-${sevClass}">
-        <div class="alert-head">
-          <strong>${esc(a.title)}</strong>
-          <div class="alert-badges">
-            <span class="status-pill status-info">${esc(a.severity)}</span>
-            <span class="status-pill status-idle">${esc(a.alert_type)}</span>
-            <span class="status-pill ${a.status === "open" ? "status-ok" : "status-idle"}">${esc(a.status)}</span>
-          </div>
-        </div>
-        <div class="alert-meta">${esc(a.summary)}</div>
-        ${supHtml}
-        ${rcaHtml}
-        <div class="muted-text">审计：AST 护栏 ${esc(audit.ast_guardrail || "PASSED")} · RLS <code>${esc(a.principal)}</code> · LLM 调用 ${esc(audit.llm_calls ?? 0)} 次 · ID <code>${esc(a.id)}</code></div>
-        <div class="alert-actions">
-          <button type="button" class="btn-secondary" data-alert-id="${esc(a.id)}" data-act="feishu">📨 飞书卡片</button>
-          <button type="button" class="btn-secondary" data-alert-id="${esc(a.id)}" data-act="acknowledge">✓ 确认跟进</button>
-          <button type="button" class="btn-secondary" data-alert-id="${esc(a.id)}" data-act="resolve">✅ 结案</button>
-          <button type="button" class="btn-secondary" data-alert-id="${esc(a.id)}" data-act="false_positive">🛡️ 标为已知事件(回流本体)</button>
-          <button type="button" class="btn-secondary" data-alert-id="${esc(a.id)}" data-act="repush_feishu">↗ 重推飞书</button>
-        </div>
-      </div>
-    `;
-  }
-
   async function refreshProactive() {
     const [stRes, alRes] = await Promise.all([
       fetch("/api/v1/proactive/status", { headers: authHeaders() }),
@@ -509,12 +773,13 @@
     daemonStatusBadge.textContent = daemonRunning ? `守护进程：运行中 (${st.interval_seconds}s)` : "守护进程：未启动";
     daemonStatusBadge.className = `status-pill ${daemonRunning ? "status-ok" : "status-idle"}`;
     toggleDaemonBtn.textContent = daemonRunning ? "⏹ 停止守护" : "▶ 启动常驻守护";
-    feishuModeBadge.textContent = st.feishu_configured ? "飞书接口：Live Webhook" : "飞书接口：Dry-Run 卡片预览";
+    feishuModeBadge.textContent = st.feishu_configured ? "飞书接口：Live Webhook" : "飞书接口：内置双向沙箱";
     openAlertBadge.textContent = String((st.alert_counts || {}).open || 0);
 
     const alerts = al.alerts || [];
+    alertsCache = alerts;
     if (!alerts.length) {
-      alertsFeed.innerHTML = `<div class="empty-hint"><h3>当前权限（${esc(al.principal)}）暂无告警记录</h3><p>点击上方 <strong>🔍 立即巡检</strong>，主动看护引擎将按四层业务本体扫描监控规则并生成自动归因报告与飞书卡片。</p></div>`;
+      alertsFeed.innerHTML = `<div class="empty-hint"><h3>当前权限（${esc(al.principal)}）暂无告警记录</h3><p>点击上方 <strong>🔍 立即巡检</strong>，主动看护引擎将按四层业务本体与动态水位线扫描监控规则（含局部暗雷扫描）。</p></div>`;
       return;
     }
     alertsFeed.innerHTML = alerts.map(renderAlertCard).join("");
@@ -523,20 +788,21 @@
         const id = btn.getAttribute("data-alert-id");
         const act = btn.getAttribute("data-act");
         if (act === "feishu") showFeishuCard(id);
-        else actOnAlert(id, act);
+        else if (act === "jump_chat") jumpAlertToChat(id);
+        else actOnAlert(id, act, btn);
       });
     });
   }
 
   async function triggerScan(force) {
-    scanSummaryText.textContent = "正在执行零幻觉主动巡检与本体归因...";
+    scanSummaryText.textContent = "正在执行动态水位异动看护与子空间暗雷扫描...";
     const res = await fetch("/api/v1/proactive/scan", {
       method: "POST",
       headers: authHeaders(),
       body: JSON.stringify({ force }),
     });
     const out = await res.json();
-    scanSummaryText.textContent = `巡检完成：扫描 ${out.monitors_scanned} 条规则 · 新触发 ${out.triggered_open} · 本体降噪 ${out.suppressed_by_ontology} · 去重跳过 ${out.dedup_skipped}`;
+    scanSummaryText.textContent = `巡检完成：扫描 ${out.monitors_scanned} 条规则 · 触发告警 ${out.triggered_open} · 本体降噪 ${out.suppressed_by_ontology} · 去重跳过 ${out.dedup_skipped}`;
     await refreshProactive();
   }
 
@@ -556,14 +822,232 @@
     await refreshProactive();
   });
 
-  principalSelect.addEventListener("change", async () => {
-    await acquireSession(principalSelect.value);
-    await refreshProactive();
+  // ── Phase 2: Executive Business Briefings & Dual Share Scope ──
+
+  function renderBriefingReport(rep) {
+    const kpis = (rep.kpi_scorecard || [])
+      .map(
+        (k) => `
+        <div class="kpi-tile">
+          <div class="kpi-label">${esc(k.label)}</div>
+          <div class="kpi-val">${esc(k.after_display)}</div>
+          <div class="kpi-delta ${esc(k.health)}">环比 ${esc(k.delta_pct_display)} <span class="muted-text">(前值 ${esc(k.before_display)})</span></div>
+        </div>`
+      )
+      .join("");
+
+    const growths = (rep.growth_highlights || [])
+      .map((g) => `<div>• <code>${esc(g.dimension)}=${esc(g.key)}</code>：<strong style="color:#34d399">${esc(g.delta_display)}</strong> (${esc(g.pct_display)})</div>`)
+      .join("") || "<div class='muted-text'>本期无显著正向拉升项</div>";
+
+    const risks = (rep.risk_drags || [])
+      .map((r) => `<div>• <code>${esc(r.dimension)}=${esc(r.key)}</code>：<strong style="color:#f87171">${esc(r.delta_display)}</strong> (${esc(r.pct_display)})</div>`)
+      .join("") || "<div class='muted-text'>本期无显著负向拖累项</div>";
+
+    const voice = rep.customer_voice_unstructured || {};
+    const voiceAfter = voice.after || {};
+    const voiceTopics = (voiceAfter.top_complaint_topics || [])
+      .map((t) => `<span class="dr-chip" style="border-color:#fbbf24">🗣️ ${esc(t.label)}: ${esc(t.mentions)} 单 (${esc(t.share_of_low_score_pct)}%)</span>`)
+      .join("");
+
+    const actions = (rep.recommended_actions || [])
+      .map((a, i) => `<div style="margin:4px 0">${i + 1}. ${esc(a)}</div>`)
+      .join("");
+
+    let traceBlock = "";
+    if (rep.active_share_scope === "full_trace") {
+      const steps = (rep.execution_trace || []).map((s) => `<div>${esc(s)}</div>`).join("");
+      const sqlItems = (rep.sql_audit_trail || [])
+        .slice(0, 6)
+        .map((s) => `<div style="margin-top:6px"><strong>[${esc(s.metric)}] AST RLS 生效 SQL：</strong><pre class="sql-box">${esc(s.effective_rls_sql)}</pre></div>`)
+        .join("");
+      const prov = (rep.rag_provenance || [])
+        .map((p) => `<code>${esc(p.chunk_id)}</code> (${esc(p.heading)} · sha256:${esc(p.doc_sha256)})`)
+        .join(" | ");
+      traceBlock = `
+        <div class="deep-research-box" style="margin-top:12px">
+          <div><strong>🔍 AI 执行计划与 AST RLS SQL 审计凭证（Full Trace 视图专属）</strong></div>
+          <div class="muted-text" style="margin-top:4px">${steps}</div>
+          ${sqlItems}
+          ${prov ? `<div class="muted-text" style="margin-top:8px">📚 知识溯源：${prov}</div>` : ""}
+        </div>
+      `;
+    }
+
+    briefingCanvas.innerHTML = `
+      <div class="alert-card">
+        <div class="alert-head">
+          <strong>${esc(rep.title)}</strong>
+          <div class="alert-badges">
+            <span class="status-pill status-info">${rep.active_share_scope === "executive" ? "仅结论视图 (Executive)" : "完整审计轨迹 (Full Trace)"}</span>
+            <span class="status-pill status-ok">RLS: ${esc(rep.principal)}</span>
+          </div>
+        </div>
+        <div class="alert-rca"><strong>📌 管理层经营综述</strong><div style="margin-top:4px">${esc(rep.executive_summary)}</div></div>
+        <div class="kpi-grid">${kpis}</div>
+        <div class="dual-cols">
+          <div class="alert-rca"><strong>🚀 核心增长引擎</strong><div style="margin-top:6px">${growths}</div></div>
+          <div class="alert-rca"><strong>⚠️ 核心风险拖累</strong><div style="margin-top:6px">${risks}</div></div>
+        </div>
+        <div class="alert-rca">
+          <strong>🗣️ 非结构化客户评价语义洞察（隐私脱敏聚合）</strong>
+          <div class="muted-text" style="margin-top:4px">本期评价均分 ${esc(voiceAfter.avg_score ?? "—")} · 低分差评率 ${esc(voiceAfter.low_score_rate_pct ?? 0)}%（环比 ${esc(voice.low_score_rate_delta_pp >= 0 ? "+" + voice.low_score_rate_delta_pp : voice.low_score_rate_delta_pp)} pp）</div>
+          ${voiceTopics ? `<div class="dr-chips">${voiceTopics}</div>` : ""}
+        </div>
+        <div class="alert-rca"><strong>🎯 下周期建议运营动作</strong><div style="margin-top:4px">${actions}</div></div>
+        ${traceBlock}
+        <div class="muted-text">审计哈希：Semantic <code>${esc((rep.audit || {}).semantic_hash)}</code> · Ontology <code>${esc((rep.audit || {}).ontology_hash)}</code> · Report ID <code>${esc(rep.id)}</code></div>
+      </div>
+    `;
+  }
+
+  async function loadBriefingById(reportId) {
+    currentBriefingId = reportId;
+    const res = await fetch(`/api/v1/proactive/briefings/${encodeURIComponent(reportId)}?scope=${encodeURIComponent(currentShareScope)}`, {
+      headers: authHeaders(),
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    renderBriefingReport(data.report);
+  }
+
+  async function refreshBriefingsList() {
+    const res = await fetch(`/api/v1/proactive/briefings?scope=${encodeURIComponent(currentShareScope)}`, { headers: authHeaders() });
+    if (!res.ok) return;
+    const data = await res.json();
+    const list = data.reports || [];
+    if (!list.length) {
+      briefingHistoryList.textContent = "暂无已生成报告，点击左侧“✨ 生成智能经营报告”创建";
+      return;
+    }
+    briefingHistoryList.innerHTML = list
+      .map(
+        (r) =>
+          `<div class="skill-item"><div><strong>${esc(r.period_label)}</strong> <span class="muted-text">[${esc(r.principal)}]</span></div><button type="button" class="btn-secondary" data-rpt-id="${esc(r.id)}">查看</button></div>`
+      )
+      .join("");
+    briefingHistoryList.querySelectorAll("button[data-rpt-id]").forEach((btn) => {
+      btn.addEventListener("click", () => loadBriefingById(btn.getAttribute("data-rpt-id")));
+    });
+    if (!currentBriefingId && list[0]) {
+      renderBriefingReport(list[0]);
+      currentBriefingId = list[0].id;
+    }
+  }
+
+  async function refreshSubscriptions() {
+    const res = await fetch("/api/v1/proactive/subscriptions", { headers: authHeaders() });
+    if (!res.ok) return;
+    const data = await res.json();
+    const subs = data.subscriptions || [];
+    if (!subs.length) {
+      subscriptionList.textContent = "暂无定时订阅策略";
+      return;
+    }
+    subscriptionList.innerHTML = subs
+      .map(
+        (s) =>
+          `<div class="skill-item"><div><strong>${esc(s.name)}</strong><div class="muted-text">${esc(s.cron_label)} · ${esc(s.window_policy)} · ${esc(s.share_scope)}</div></div><span class="status-pill status-ok">已启用</span></div>`
+      )
+      .join("");
+  }
+
+  function setShareScope(scope) {
+    currentShareScope = scope;
+    scopeExecBtn.classList.toggle("active", scope === "executive");
+    scopeTraceBtn.classList.toggle("active", scope === "full_trace");
+    if (currentBriefingId) {
+      loadBriefingById(currentBriefingId);
+    }
+  }
+  scopeExecBtn.addEventListener("click", () => setShareScope("executive"));
+  scopeTraceBtn.addEventListener("click", () => setShareScope("full_trace"));
+
+  genBriefingBtn.addEventListener("click", async () => {
+    genBriefingBtn.disabled = true;
+    genBriefingBtn.textContent = "正在合成经营洞察报告...";
+    try {
+      const res = await fetch("/api/v1/proactive/briefings/generate", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({
+          window_policy: briefingWindowSelect.value,
+          share_scope: currentShareScope,
+          push_feishu: true,
+        }),
+      });
+      const out = await res.json();
+      if (!res.ok) {
+        alert(`生成报告失败: ${out.detail || res.status}`);
+        return;
+      }
+      currentBriefingId = out.report.id;
+      renderBriefingReport(out.report);
+      await refreshBriefingsList();
+    } finally {
+      genBriefingBtn.disabled = false;
+      genBriefingBtn.textContent = "✨ 生成智能经营报告";
+    }
   });
 
-  initCatalog().then(() => {
-    refreshSkills();
-    refreshOntology();
-    refreshProactive();
+  subBriefingBtn.addEventListener("click", async () => {
+    const name = window.prompt("输入常驻经营报告订阅名称：", `${principalSelect.value} 周一经营晨报`);
+    if (!name) return;
+    const res = await fetch("/api/v1/proactive/subscriptions", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({
+        name,
+        window_policy: briefingWindowSelect.value,
+        cron_label: "每周一 09:00 推送飞书",
+        share_scope: currentShareScope,
+      }),
+    });
+    if (res.ok) {
+      await refreshSubscriptions();
+    }
+  });
+
+  principalSelect.addEventListener("change", async () => {
+    currentBriefingId = null;
+    await acquireSession(principalSelect.value);
+    await refreshProactive();
+    await refreshBriefingsList();
+    await refreshSubscriptions();
+  });
+
+  async function handleUrlDeepLink() {
+    const params = new URLSearchParams(window.location.search);
+    const tab = params.get("tab");
+    const alertId = params.get("alert_id");
+    const reportId = params.get("report_id");
+    const scope = params.get("scope");
+
+    if (scope === "executive" || scope === "full_trace") {
+      currentShareScope = scope;
+      scopeExecBtn.classList.toggle("active", scope === "executive");
+      scopeTraceBtn.classList.toggle("active", scope === "full_trace");
+    }
+    if (tab === "briefing" || reportId) {
+      switchTab("briefing");
+      await refreshBriefingsList();
+      await refreshSubscriptions();
+      if (reportId) await loadBriefingById(reportId);
+    } else if (tab === "chat") {
+      switchTab("chat");
+    } else if (alertId) {
+      switchTab("proactive");
+      const cardEl = document.getElementById(`card-${alertId}`);
+      if (cardEl) {
+        cardEl.classList.add("highlight-pulse");
+        cardEl.scrollIntoView({ behavior: "smooth", block: "center" });
+        await showFeishuCard(alertId);
+      }
+    }
+  }
+
+  initCatalog().then(async () => {
+    await Promise.all([refreshSkills(), refreshOntology(), refreshProactive()]);
+    await handleUrlDeepLink();
   });
 })();

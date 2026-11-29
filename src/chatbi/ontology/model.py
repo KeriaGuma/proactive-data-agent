@@ -84,17 +84,29 @@ class MonitorRule(Strict):
     name: str
     metric: str
     principal: str = "hq_analyst"
-    before: Period
-    after: Period
+    window_policy: Literal["static", "rolling_mom", "rolling_7d_wow", "mtd_vs_prev"] = "static"
+    before: Period | None = None
+    after: Period | None = None
     filters: dict[str, str] = Field(default_factory=dict)
     direction: Literal["drop", "spike", "both"] = "both"
     min_abs_delta: float = Field(default=0.0, ge=0.0)
     min_pct_change: float = Field(default=0.05, ge=0.0)
     p1_pct_change: float = Field(default=0.15, ge=0.0)
+    zscore_threshold: float | None = Field(default=None, ge=0.5)
     min_observed_days: int = Field(default=25, ge=1, le=366)
     auto_rca: bool = True
+    subspace_spotlight: bool = False
+    subspace_min_share: float = Field(default=0.10, ge=0.01, le=1.0)
+    subspace_min_pct_change: float = Field(default=0.25, ge=0.05)
+    auto_deep_research: bool = False
     channels: list[Literal["in_app", "feishu"]] = Field(default_factory=lambda: ["in_app", "feishu"])
     enabled: bool = True
+
+    @model_validator(mode="after")
+    def _validate_window(self) -> MonitorRule:
+        if self.window_policy == "static" and (self.before is None or self.after is None):
+            raise ValueError("static window_policy requires explicit before and after periods")
+        return self
 
 
 class AlertRecord(Strict):
@@ -104,7 +116,7 @@ class AlertRecord(Strict):
     monitor_name: str
     metric: str
     principal: str
-    alert_type: Literal["business_anomaly", "data_quality", "suppressed_digest"]
+    alert_type: Literal["business_anomaly", "masked_subspace_anomaly", "data_quality", "suppressed_digest"]
     severity: Literal["P1", "P2", "P3", "INFO"]
     status: Literal["open", "acknowledged", "resolved", "false_positive", "suppressed"]
     dedup_key: str
@@ -114,6 +126,7 @@ class AlertRecord(Strict):
     summary: str
     metrics_snapshot: dict[str, Any] = Field(default_factory=dict)
     rca: dict[str, Any] = Field(default_factory=dict)
+    deep_research: dict[str, Any] | None = None
     suppressed_by: list[dict[str, Any]] = Field(default_factory=list)
     audit: dict[str, Any] = Field(default_factory=dict)
     deliveries: list[dict[str, Any]] = Field(default_factory=list)
@@ -122,7 +135,7 @@ class AlertRecord(Strict):
 
 
 class AlertActionRequest(Strict):
-    action: Literal["acknowledge", "resolve", "false_positive", "repush_feishu"]
+    action: Literal["acknowledge", "resolve", "false_positive", "repush_feishu", "deep_research"]
     note: str = Field(default="", max_length=500)
     register_event_name: str | None = Field(default=None, max_length=120)
     suppress_future: bool = True

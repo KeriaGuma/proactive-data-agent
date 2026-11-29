@@ -182,3 +182,36 @@ monitors:
     auto_rca: true
     channels: [in_app, feishu]
     enabled: true
+
+  - id: mon_hq_watermark_rolling_mom
+    name: 全站商品销售额动态水位月度滚动看护
+    metric: item_sales
+    principal: hq_analyst
+    window_policy: rolling_mom
+    direction: drop
+    min_abs_delta: 15000
+    min_pct_change: 0.05
+    p1_pct_change: 0.15
+    zscore_threshold: 1.8
+    min_observed_days: 25
+    auto_rca: true
+    channels: [in_app, feishu]
+    enabled: true
+
+  - id: mon_hq_subspace_spotlight
+    name: 全站大盘平稳期局部暗雷扫描（Subspace Spotlight）
+    metric: gmv
+    principal: hq_analyst
+    before: { start: "2018-05-01", end: "2018-06-01" }
+    after: { start: "2018-06-01", end: "2018-07-01" }
+    direction: drop
+    min_abs_delta: 15000
+    min_pct_change: 0.08
+    p1_pct_change: 0.15
+    min_observed_days: 25
+    subspace_spotlight: true
+    subspace_min_share: 0.15
+    subspace_min_pct_change: 0.30
+    auto_rca: true
+    channels: [in_app, feishu]
+    enabled: true

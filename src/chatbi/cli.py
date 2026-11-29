@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -120,6 +121,17 @@ def main(argv: list[str] | None = None) -> None:
     p_wd.add_argument("--force", action="store_true", help="Ignore dedup cache and re-evaluate all monitors")
     p_wd.add_argument("--feishu-webhook", default=None, help="Optional Feishu custom bot webhook URL")
     p_wd.add_argument("--feishu-secret", default=None, help="Optional Feishu webhook HMAC secret")
+
+    p_br = sub.add_parser("briefing", help="Generate an Executive Business Insights Report (supports executive vs full_trace scope)")
+    p_br.add_argument("--database", default="var/olist.duckdb")
+    p_br.add_argument("--state-db", default="var/state.sqlite")
+    p_br.add_argument("--principal", default="hq_analyst")
+    p_br.add_argument("--window-policy", choices=["rolling_mom", "rolling_7d_wow", "mtd_vs_prev"], default="rolling_mom")
+    p_br.add_argument("--scope", choices=["executive", "full_trace"], default="executive")
+
+    p_fb = sub.add_parser("feishu-bot", help="Start Feishu bidirectional Digital Employee WebSocket long-connection bot")
+    p_fb.add_argument("--database", default="var/olist.duckdb")
+    p_fb.add_argument("--state-db", default="var/state.sqlite")
 
     args = parser.parse_args(argv)
 
@@ -240,6 +252,54 @@ def main(argv: list[str] | None = None) -> None:
         except KeyboardInterrupt:
             sched.stop()
             print("Watchdog stopped.")
+        return
+
+    if args.cmd == "briefing":
+        from chatbi.proactive.briefing import BriefingGenerateRequest, ExecutiveBriefingEngine
+
+        store = Store(args.state_db)
+        engine = ExecutiveBriefingEngine(
+            database_path=args.database,
+            store=store,
+            model_factory=(lambda: HTTPModel.from_env()) if os.getenv("CHATBI_API_KEY") else None,
+        )
+        rep = engine.generate(
+            BriefingGenerateRequest(window_policy=args.window_policy, share_scope=args.scope),
+            principal_id=args.principal,
+        )
+        print(dumps(rep))
+        return
+
+    if args.cmd == "feishu-bot":
+        app_id = os.getenv("FEISHU_APP_ID", "").strip()
+        app_secret = os.getenv("FEISHU_APP_SECRET", "").strip()
+        if not app_id or not app_secret:
+            print(
+                "Feishu WebSocket Long-Connection requires FEISHU_APP_ID and FEISHU_APP_SECRET in .env.\n"
+                "Tip: Without Feishu enterprise credentials, run `chatbi serve` to use the built-in Feishu Interactive Sandbox & HTTP callbacks.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        try:
+            import lark_oapi as lark  # type: ignore
+        except ImportError:
+            print("Install optional Feishu SDK first: `.venv/bin/pip install lark-oapi`", file=sys.stderr)
+            sys.exit(1)
+        from chatbi.notifications.feishu_bot import FeishuBotService
+        from chatbi.proactive.sentinel import ProactiveSentinel
+
+        store = Store(args.state_db)
+        m_fac = (lambda: HTTPModel.from_env()) if os.getenv("CHATBI_API_KEY") else None
+        sentinel = ProactiveSentinel(database_path=args.database, store=store, model_factory=m_fac)
+        bot = FeishuBotService(database_path=args.database, store=store, sentinel=sentinel, model_factory=m_fac)
+
+        def _on_msg(data) -> None:
+            raw = json.loads(lark.JSON.marshal(data))
+            bot.handle_event_webhook(raw)
+
+        handler = lark.EventDispatcherHandler.builder("", "").register_p2_im_message_receive_v1(_on_msg).build()
+        cli = lark.ws.Client(app_id, app_secret, event_handler=handler, log_level=lark.LogLevel.INFO)
+        cli.start()
 
 
 if __name__ == "__main__":

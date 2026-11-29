@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import os
 import threading
+import time
 from datetime import date
 from pathlib import Path
 from typing import Callable, Literal
@@ -23,15 +24,23 @@ from chatbi.engine.storage import Store, dumps
 from chatbi.guardrails.semantics import ASSETS_ROOT, Catalog
 from chatbi.models import HTTPModel, Model
 from chatbi.notifications.base import NotificationHub
-from chatbi.notifications.feishu import FeishuNotifier
+from chatbi.notifications.feishu import FeishuNotifier, build_feishu_briefing_card
+from chatbi.notifications.feishu_bot import FeishuBotService, FeishuThreadAskRequest
 from chatbi.ontology.model import AlertActionRequest, BusinessEvent, BusinessOntology, load_ontology
 from chatbi.orchestration.router import AdaptiveOrchestrator
 from chatbi.orchestration.skills import SkillRunParams, execute_skill, extract_skill_from_session
 from chatbi.orchestration.tools import Tools
+from chatbi.proactive.briefing import (
+    BriefingGenerateRequest,
+    BriefingSubscriptionRequest,
+    ExecutiveBriefingEngine,
+    ShareScope,
+    project_briefing_view,
+)
 from chatbi.proactive.scheduler import ProactiveScheduler
 from chatbi.proactive.sentinel import ProactiveSentinel
 
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 STATIC_DIR = Path(__file__).resolve().parents[1] / "static"
 SESSION_COOKIE = "chatbi_session"
 WORKBENCH_CSP = (
@@ -150,17 +159,6 @@ def create_app(
     principals = PrincipalRegistry()
     feishu = FeishuNotifier(webhook_url=feishu_webhook_url)
     hub = NotificationHub([feishu])
-    sentinel = ProactiveSentinel(
-        database_path=db_loc,
-        store=store,
-        catalog=cat,
-        ontology=ont,
-        principals=principals,
-        hub=hub,
-        knowledge_dir=k_dir,
-    )
-    scheduler = ProactiveScheduler(sentinel, interval_seconds=watchdog_interval_seconds)
-
     ent_embedder = embedder
     if ent_embedder is None and os.getenv("ENTERPRISE_EMBEDDING_API_KEY"):
         ent_embedder = HTTPEmbedder(
@@ -170,6 +168,36 @@ def create_app(
         )
     retriever = HybridRetriever(cat, knowledge_dir=k_dir, embedder=ent_embedder, store=store)
     llm_factory = model_factory or _enterprise_model_from_env
+
+    sentinel = ProactiveSentinel(
+        database_path=db_loc,
+        store=store,
+        catalog=cat,
+        ontology=ont,
+        principals=principals,
+        hub=hub,
+        knowledge_dir=k_dir,
+        model_factory=llm_factory,
+    )
+    scheduler = ProactiveScheduler(sentinel, interval_seconds=watchdog_interval_seconds)
+    briefing_engine = ExecutiveBriefingEngine(
+        database_path=db_loc,
+        store=store,
+        catalog=cat,
+        ontology=ont,
+        principals=principals,
+        hub=hub,
+        model_factory=llm_factory,
+    )
+    feishu_bot = FeishuBotService(
+        database_path=db_loc,
+        store=store,
+        sentinel=sentinel,
+        catalog=cat,
+        principals=principals,
+        retriever=retriever,
+        model_factory=llm_factory,
+    )
 
     @contextlib.asynccontextmanager
     async def _lifespan(_app: FastAPI):
@@ -592,5 +620,132 @@ def create_app(
                 limit=min(limit, 100),
             )
         }
+
+    # ── Phase 1 & 2: Deep Research, Executive Briefings & Bidirectional Feishu Bot APIs ──
+
+    @app.post("/api/v1/proactive/alerts/{alert_id}/deep-research")
+    def trigger_alert_deep_research(
+        alert_id: str,
+        principal: Principal = Depends(current_principal),
+    ):
+        try:
+            return sentinel.run_deep_research(alert_id, actor_principal=principal.username)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @app.post("/api/v1/proactive/briefings/generate")
+    def generate_executive_briefing(
+        req: BriefingGenerateRequest | None = None,
+        principal: Principal = Depends(current_principal),
+    ):
+        body = req or BriefingGenerateRequest()
+        view = briefing_engine.generate(body, principal_id=principal.username)
+        feishu_card = None
+        if body.push_feishu:
+            full_rep = store.get_briefing(view["id"]) or view
+            feishu_card = build_feishu_briefing_card(full_rep, share_scope=body.share_scope)
+            store.save_outbox_receipt(
+                {
+                    "id": uid("dlv"),
+                    "alert_id": view["id"],
+                    "channel": "feishu",
+                    "target": ont.resolve_channel(principal.scope.allowed_values),
+                    "mode": "live" if feishu.webhook_url else "dry_run",
+                    "status": "dry_run_recorded",
+                    "payload": feishu_card,
+                    "created": time.time(),
+                }
+            )
+        return {"report": view, "feishu_card": feishu_card}
+
+    @app.get("/api/v1/proactive/briefings")
+    def list_executive_briefings(
+        scope: ShareScope = "executive",
+        limit: int = 20,
+        principal: Principal = Depends(current_principal),
+    ):
+        raw_list = store.list_briefings(principal=principal.username, limit=min(limit, 50))
+        return {
+            "principal": principal.username,
+            "reports": [project_briefing_view(r, scope) for r in raw_list],
+        }
+
+    @app.get("/api/v1/proactive/briefings/{report_id}")
+    def get_executive_briefing(
+        report_id: str,
+        scope: ShareScope = "executive",
+        principal: Principal = Depends(current_principal),
+    ):
+        raw = store.get_briefing(report_id)
+        if not raw:
+            raise HTTPException(status_code=404, detail=f"Briefing report not found: {report_id}")
+        if principal.role != "admin" and raw.get("principal") != principal.username:
+            raise HTTPException(status_code=403, detail="无权查看其他租户范围的经营洞察报告")
+        full_view = project_briefing_view(raw, scope)
+        feishu_card = build_feishu_briefing_card(raw, share_scope=scope)
+        return {"report": full_view, "feishu_card": feishu_card}
+
+    @app.post("/api/v1/proactive/subscriptions")
+    def create_briefing_subscription(
+        req: BriefingSubscriptionRequest,
+        principal: Principal = Depends(current_principal),
+    ):
+        sub = {
+            "id": uid("sub"),
+            "name": req.name,
+            "principal": principal.username,
+            "window_policy": req.window_policy,
+            "cron_label": req.cron_label,
+            "share_scope": req.share_scope,
+            "channels": req.channels,
+            "enabled": req.enabled,
+            "created": time.time(),
+        }
+        return {"subscription": store.save_subscription(sub)}
+
+    @app.get("/api/v1/proactive/subscriptions")
+    def get_briefing_subscriptions(principal: Principal = Depends(current_principal)):
+        return {"subscriptions": store.list_subscriptions(principal=principal.username)}
+
+    @app.post("/api/v1/integrations/feishu/events")
+    async def feishu_events_webhook(request: Request):
+        payload = await request.json()
+        try:
+            return feishu_bot.handle_event_webhook(payload)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/v1/integrations/feishu/card-action")
+    async def feishu_card_action_webhook(
+        request: Request,
+        principal: Principal = Depends(current_principal),
+    ):
+        payload = await request.json()
+        try:
+            # When invoked from Workbench sandbox or authenticated proxy, enforce caller's principal
+            actor = None if payload.get("header") else principal.username
+            return feishu_bot.handle_card_action(payload, actor_override=actor)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/integrations/feishu/thread-ask")
+    def feishu_thread_ask(
+        req: FeishuThreadAskRequest,
+        principal: Principal = Depends(current_principal),
+    ):
+        try:
+            return feishu_bot.answer_thread_question(req, caller_principal=principal.username)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     return app

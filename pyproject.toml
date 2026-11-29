@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chatbi-agent"
-version = "0.3.0"
+version = "0.4.0"
 description = "Proactive Enterprise Data Agent with Business Ontology, Hybrid RAG, and SQL AST Guardrails"
 readme = "README.md"
 requires-python = ">=3.12"

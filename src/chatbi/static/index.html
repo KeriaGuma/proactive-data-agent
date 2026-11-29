@@ -9,10 +9,11 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="badge-accent">ChatBI v0.3</span>
+      <span class="badge-accent">ChatBI v0.4</span>
       <strong>Proactive Data Agent &amp; Business Ontology</strong>
       <nav class="tab-nav">
         <button id="tabProactive" type="button" class="tab-btn active">🛡️ 主动看护中心 <span id="openAlertBadge" class="pill">0</span></button>
+        <button id="tabBriefing" type="button" class="tab-btn">📊 经营洞察报告</button>
         <button id="tabChat" type="button" class="tab-btn">💬 交互问数与归因</button>
       </nav>
     </div>
@@ -38,7 +39,7 @@
         <div class="toolbar-left">
           <span id="daemonStatusBadge" class="status-pill status-idle">守护进程：未启动</span>
           <span id="feishuModeBadge" class="status-pill status-info">飞书接口：检测中...</span>
-          <span id="scanSummaryText" class="muted-text">点击“立即巡检”按业务本体执行零幻觉异动扫描与二阶归因</span>
+          <span id="scanSummaryText" class="muted-text">支持动态水位滚动窗、局部暗雷扫描（Subspace Spotlight）与 P1 跨指标/差评融合深度研究</span>
         </div>
         <div class="toolbar-actions">
           <button id="runScanBtn" type="button" class="btn-primary">🔍 立即巡检</button>
@@ -49,15 +50,26 @@
       <div id="alertsFeed" class="alerts-feed">
         <div class="empty-hint">
           <h3>常驻主动型 Data Agent 已就绪</h3>
-          <p>无需等待业务人员提问：系统按 <strong>四层业务本体</strong> 定期感知指标波动，先做 <strong>数据完整性门控</strong> 与 <strong>已知事件日历降噪</strong>，命中异常后自动触发 <strong>两因素分解 + 二阶正交下钻归因</strong>，并生成可审计的 <strong>飞书交互卡片</strong>。</p>
+          <p>系统按 <strong>四层业务本体 + 动态水位线</strong> 主动盯盘：先过 <strong>数据完整性门控</strong> 与 <strong>事件日历降噪</strong>，同时扫描 <strong>大盘平稳下的局部子群体暗雷</strong>，并支持一键拉起 <strong>跨指标 + 非结构化评价融合深度研究</strong> 与 <strong>飞书群内线程追问</strong>。</p>
         </div>
       </div>
     </section>
 
     <aside class="inspector-pane">
       <div class="card">
-        <h4>飞书机器人卡片预览 (Feishu Interactive Card Outbox)</h4>
-        <div id="feishuPreviewBox" class="artifact-view">点击任意告警卡片上的“📨 飞书卡片”查看完整推送 JSON 与审计凭证</div>
+        <div class="card-head-row">
+          <h4>飞书双向数字员工沙箱 (Feishu Interactive Bot &amp; Thread)</h4>
+          <button id="toggleFeishuRawBtn" type="button" class="btn-tiny">{ } 切换原始 JSON</button>
+        </div>
+        <div id="feishuToastBanner" class="feishu-toast" style="display:none"></div>
+        <div id="feishuPreviewBox" class="artifact-view">点击左侧任意告警卡片上的“📨 飞书交互”即可在此体验飞书卡片按钮原地回调与告警线程 @DataAgent 追问</div>
+        <div id="feishuThreadPanel" class="feishu-thread-panel" style="display:none">
+          <div id="feishuThreadMessages" class="feishu-thread-messages"></div>
+          <form id="feishuThreadForm" class="feishu-thread-form">
+            <input id="feishuThreadInput" type="text" placeholder="在此飞书告警线程下回复，例如：@DataAgent 同期物流准时率和评价均分是多少？" required />
+            <button type="submit" class="btn-primary">发送追问</button>
+          </form>
+        </div>
       </div>
       <div class="card">
         <h4>轻量业务本体 (4-Layer Business Ontology)</h4>
@@ -66,16 +78,58 @@
     </aside>
   </main>
 
+  <main id="briefingView" class="proactive-layout" style="display:none">
+    <section class="proactive-main">
+      <div class="proactive-toolbar card">
+        <div class="toolbar-left">
+          <label class="muted-text">统计窗口
+            <select id="briefingWindowSelect">
+              <option value="rolling_mom">动态最新完整月环比 (rolling_mom)</option>
+              <option value="rolling_7d_wow">动态近 7 日同星期环比 (rolling_7d_wow)</option>
+              <option value="mtd_vs_prev">当月累计对比上月同期 (mtd_vs_prev)</option>
+            </select>
+          </label>
+          <div class="scope-switch" role="group" aria-label="分享粒度切换">
+            <button id="scopeExecBtn" type="button" class="btn-tiny active">👔 仅结论摘要 (高管分享)</button>
+            <button id="scopeTraceBtn" type="button" class="btn-tiny">🔍 含 AI 推理轨迹与 SQL (审计复盘)</button>
+          </div>
+        </div>
+        <div class="toolbar-actions">
+          <button id="genBriefingBtn" type="button" class="btn-primary">✨ 生成智能经营报告</button>
+          <button id="subBriefingBtn" type="button" class="btn-secondary">⏰ 添加定时订阅</button>
+        </div>
+      </div>
+      <div id="briefingCanvas" class="alerts-feed">
+        <div class="empty-hint">
+          <h3>常驻订阅式《智能经营洞察报告》</h3>
+          <p>一键串联北极星指标矩阵、区域与类目涨跌结构、非结构化客户差评痛点及业务规则库，自动产出管理层经营报告，并支持 <strong>「仅结论」</strong> 与 <strong>「含 AI 推理轨迹及 AST RLS SQL」</strong> 双粒度灵活分享。</p>
+        </div>
+      </div>
+    </section>
+
+    <aside class="inspector-pane">
+      <div class="card">
+        <h4>历史报告存档 (Saved Briefings)</h4>
+        <div id="briefingHistoryList" class="skill-list">暂无历史报告</div>
+      </div>
+      <div class="card">
+        <h4>常驻推送订阅策略 (Active Subscriptions)</h4>
+        <div id="subscriptionList" class="skill-list">暂无订阅任务</div>
+      </div>
+    </aside>
+  </main>
+
   <main id="chatView" class="layout" style="display:none">
     <section class="chat-pane">
+      <div id="chatContextBanner" class="context-banner" style="display:none"></div>
       <div id="timeline" class="timeline">
         <div class="empty-hint">
           <h3>输入自然语言问数或异动归因指令</h3>
-          <p>支持实时 SSE 推理步骤流、BM25 + Embedding 混合检索溯源、<code>sqlglot</code> AST 扇出护栏校验与多租户行权限隔离。</p>
+          <p>支持实时 SSE 推理步骤流、静态前缀 KV 缓存、BM25 + Embedding 混合检索溯源、<code>sqlglot</code> AST 扇出护栏校验与多租户行权限隔离。</p>
         </div>
       </div>
       <form id="chatForm" class="composer">
-        <input id="messageInput" type="text" placeholder="例如：调查 2018年6月相比7月 不含运费商品金额的变化原因..." required />
+        <input id="messageInput" type="text" placeholder="例如：调查 2018-06 相比 2018-07 不含运费商品金额的变化原因..." required />
         <button id="sendBtn" type="submit" class="btn-primary">发送</button>
       </form>
     </section>

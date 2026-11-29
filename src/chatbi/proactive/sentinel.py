@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import time
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from chatbi.contracts import AnalysisGoal, Period, State, uid
 
 if TYPE_CHECKING:
     from chatbi.api.auth import PrincipalRegistry
+    from chatbi.models import Model
 from chatbi.engine.database import Database
 from chatbi.engine.storage import Store, fingerprint
 from chatbi.guardrails.semantics import ASSETS_ROOT, Catalog
@@ -25,6 +27,12 @@ from chatbi.ontology.model import (
 )
 from chatbi.orchestration.investigation import AnalyzeDimension, InvestigationTools
 from chatbi.orchestration.tools import Tools
+from chatbi.proactive.deep_research import ProactiveDeepResearcher
+from chatbi.proactive.watermark import (
+    compute_historical_zscore,
+    resolve_monitor_periods,
+    scan_subspace_spotlight,
+)
 
 
 def _fmt_money(val: Decimal | float | None, unit: str = "BRL") -> str:
@@ -52,6 +60,7 @@ class ProactiveSentinel:
         principals: PrincipalRegistry | None = None,
         hub: NotificationHub | None = None,
         knowledge_dir: Path | None = None,
+        model_factory: Callable[[], Model] | None = None,
     ):
         self.database_path = str(database_path)
         self.store = store
@@ -64,6 +73,12 @@ class ProactiveSentinel:
         self.principals = principals
         self.knowledge_dir = knowledge_dir or (ASSETS_ROOT / "knowledge")
         self.hub = hub or NotificationHub([FeishuNotifier()])
+        self.model_factory = model_factory
+        self.deep_researcher = ProactiveDeepResearcher(
+            database_path=self.database_path,
+            catalog=self.catalog,
+            knowledge_dir=self.knowledge_dir,
+        )
 
     def dynamic_events(self) -> list[BusinessEvent]:
         return [BusinessEvent.model_validate(raw) for raw in self.store.list_ontology_events()]
@@ -212,13 +227,14 @@ class ProactiveSentinel:
             restricted_columns=self.catalog.restricted_columns,
         )
         tools = Tools(db, self.catalog, self.store, knowledge_dir=self.knowledge_dir)
+        before_p, after_p, win_meta = resolve_monitor_periods(db, rule)
         dedup_key = fingerprint(
             {
                 "monitor_id": rule.id,
                 "metric": rule.metric,
                 "principal": principal.username,
-                "before": rule.before.model_dump(),
-                "after": rule.after.model_dump(),
+                "before": before_p.model_dump(),
+                "after": after_p.model_dump(),
                 "data": db.identity(),
             }
         )
@@ -228,13 +244,15 @@ class ProactiveSentinel:
         alert_id = existing["id"] if existing is not None else uid("alert")
 
         # Step 1: Data Health Gate (avoid false business alerts on incomplete periods)
-        before_days = self._observed_days(db, rule.before)
-        after_days = self._observed_days(db, rule.after)
+        before_days = self._observed_days(db, before_p)
+        after_days = self._observed_days(db, after_p)
+        span_days = max(1, (date.fromisoformat(after_p.end) - date.fromisoformat(after_p.start)).days)
+        eff_min_days = min(rule.min_observed_days, span_days)
         now = time.time()
         created_at = float(existing.get("created", now)) if existing is not None else now
         target_channel = self.ontology.resolve_channel(principal.scope.allowed_values)
 
-        if after_days < rule.min_observed_days:
+        if after_days < eff_min_days:
             alert = AlertRecord(
                 id=alert_id,
                 run_id=run_id,
@@ -246,17 +264,18 @@ class ProactiveSentinel:
                 severity="P2",
                 status="open",
                 dedup_key=dedup_key,
-                before=rule.before,
-                after=rule.after,
+                before=before_p,
+                after=after_p,
                 title=f"数据完整性预警：{rule.name}（本期仅观测 {after_days} 天）",
                 summary=(
-                    f"本期 {rule.after.start} ~ {rule.after.end} 仅观测到 {after_days} 天有效订单"
-                    f"（低于规则门槛 {rule.min_observed_days} 天），已阻断经营异动误报，请先核对上游数据发布。"
+                    f"本期 {after_p.start} ~ {after_p.end} 仅观测到 {after_days} 天有效订单"
+                    f"（低于规则门槛 {eff_min_days} 天），已阻断经营异动误报，请先核对上游数据发布。"
                 ),
                 metrics_snapshot={
                     "before_observed_days": before_days,
                     "after_observed_days": after_days,
-                    "min_observed_days": rule.min_observed_days,
+                    "min_observed_days": eff_min_days,
+                    **win_meta,
                 },
                 audit={
                     "ast_guardrail": "PASSED",
@@ -273,8 +292,8 @@ class ProactiveSentinel:
         # Step 2: Deterministic Two-Period Sense via InvestigationTools
         goal = AnalysisGoal(
             metric=rule.metric,
-            before=rule.before,
-            after=rule.after,
+            before=before_p,
+            after=after_p,
             filters=rule.filters,
             mode="investigate",
         )
@@ -305,33 +324,85 @@ class ProactiveSentinel:
         delta_f = float(delta)
         growth_f = float(growth)
         direction = "drop" if delta_f < 0 else "spike"
+        zscore_info = compute_historical_zscore(
+            db,
+            self.catalog,
+            metric=rule.metric,
+            after=after_p,
+            after_val=float(after_val or 0),
+            filters=rule.filters,
+        )
 
-        # Check threshold & direction
+        # Check threshold & direction (static threshold OR historical Z-Score breach)
         dir_ok = rule.direction == "both" or rule.direction == direction
-        threshold_ok = abs(delta_f) >= rule.min_abs_delta and abs(growth_f) >= rule.min_pct_change
+        static_breach = abs(delta_f) >= rule.min_abs_delta and abs(growth_f) >= rule.min_pct_change
+        zscore_breach = (
+            rule.zscore_threshold is not None
+            and zscore_info is not None
+            and abs(zscore_info["z_score"]) >= rule.zscore_threshold
+        )
+        threshold_ok = static_breach or zscore_breach
+
+        subspace_hit: dict[str, Any] | None = None
         if not (dir_ok and threshold_ok):
-            return {
-                "monitor_id": rule.id,
-                "outcome": "normal",
-                "before": _fmt_money(before_val, unit),
-                "after": _fmt_money(after_val, unit),
-                "pct_change": _fmt_pct(growth),
-            }
+            if rule.subspace_spotlight and before_val is not None:
+                subspace_hit = scan_subspace_spotlight(
+                    inv_tools,
+                    state,
+                    inv,
+                    rule,
+                    before_total=Decimal(str(before_val)),
+                    unit=unit,
+                    scope_dimension=principal.scope.dimension,
+                    scope_values=principal.scope.allowed_values,
+                    ontology=self.ontology,
+                )
+            if subspace_hit is None:
+                return {
+                    "monitor_id": rule.id,
+                    "outcome": "normal",
+                    "before": _fmt_money(before_val, unit),
+                    "after": _fmt_money(after_val, unit),
+                    "pct_change": _fmt_pct(growth),
+                    "window_policy": rule.window_policy,
+                }
+
+        eff_direction = subspace_hit["direction"] if subspace_hit else direction
 
         # Step 3: Anti-Alert-Fatigue Event Calendar Check
         matched_events = self.ontology.match_events(
             metric=rule.metric,
-            period=rule.after,
-            direction=direction,
+            period=after_p,
+            direction=eff_direction,
             scope_values=principal.scope.allowed_values,
             dynamic_events=self.dynamic_events(),
         )
         suppressing = [ev for ev in matched_events if ev.suppress_alert]
         annotating = [ev for ev in matched_events if not ev.suppress_alert]
 
-        # Step 4: Ontology-Guided Auto-RCA (only when triggered!)
-        rca = (
-            self._run_ontology_rca(
+        # Step 4: Ontology-Guided Auto-RCA (or Subspace Spotlight RCA)
+        if subspace_hit is not None:
+            rca = {
+                "mode": "subspace_spotlight_rca",
+                "llm_calls": 0,
+                "two_factor": None,
+                "subspace_spotlight": subspace_hit,
+                "top_drivers": [
+                    {
+                        "dimension": subspace_hit["dimension"],
+                        "key": subspace_hit["key"],
+                        "delta": subspace_hit["delta_display"],
+                        "delta_raw": subspace_hit["delta_raw"],
+                        "contribution_pct": subspace_hit["pct_change_display"],
+                        "artifact": subspace_hit["artifact"],
+                    }
+                ],
+                "second_order_drivers": subspace_hit.get("second_order_drivers", []),
+                "evidence_artifacts": [ov["artifact"], subspace_hit["artifact"]],
+                "warnings": [],
+            }
+        elif rule.auto_rca:
+            rca = self._run_ontology_rca(
                 inv_tools,
                 state,
                 inv,
@@ -341,9 +412,8 @@ class ProactiveSentinel:
                 principal.scope.allowed_values,
                 ov,
             )
-            if rule.auto_rca
-            else {}
-        )
+        else:
+            rca = {}
 
         # Build severity, status, and auditable summary
         is_suppressed = len(suppressing) > 0
@@ -351,31 +421,54 @@ class ProactiveSentinel:
             alert_type = "suppressed_digest"
             severity = "INFO"
             status = "suppressed"
+        elif subspace_hit is not None:
+            alert_type = "masked_subspace_anomaly"
+            severity = "P1" if abs(subspace_hit["pct_change"]) >= 0.35 else "P2"
+            status = "open"
         else:
             alert_type = "business_anomaly"
             severity = "P1" if abs(growth_f) >= rule.p1_pct_change else "P2"
             status = "open"
 
-        dir_cn = "下降" if direction == "drop" else "上升"
-        top_hint = ""
-        if rca.get("top_drivers"):
-            d0 = rca["top_drivers"][0]
-            top_hint = f"；最大贡献项 `{d0['dimension']}={d0['key']}`（{d0['delta']}，占比 {d0['contribution_pct']}）"
-        if rca.get("second_order_drivers"):
-            s0 = rca["second_order_drivers"][0]
-            top_hint += f"，二阶下钻指向 `{s0['parent_filter']} → {s0['dimension']}={s0['key']}`（{s0['delta']}）"
-        if annotating:
-            top_hint += f"。数据边界提示：{annotating[0].name}"
+        if subspace_hit is not None:
+            s_dir_cn = "骤降" if subspace_hit["direction"] == "drop" else "异动拉升"
+            offset_note = ""
+            if subspace_hit.get("offsetting_slices"):
+                o0 = subspace_hit["offsetting_slices"][0]
+                offset_note = f"（被 `{subspace_hit['dimension']}={o0['key']}` 反向波动抵消掩盖）"
+            title = f"[暗雷洞察] {rule.name}：大盘平稳({_fmt_pct(growth)})，但 `{subspace_hit['dimension']}={subspace_hit['key']}` {s_dir_cn} {subspace_hit['pct_change_display']}"
+            s2_note = ""
+            if subspace_hit.get("second_order_drivers"):
+                s0 = subspace_hit["second_order_drivers"][0]
+                s2_note = f"，二阶聚焦 `{s0['parent_filter']} → {s0['dimension']}={s0['key']}`（{s0['delta']}）"
+            summary = (
+                f"总体 {rule.metric} 由 {_fmt_money(before_val, unit)} 至 {_fmt_money(after_val, unit)}（仅 {_fmt_pct(growth)}），"
+                f"但占基期权重 {subspace_hit['baseline_share_pct']:.1f}% 的核心切片 `{subspace_hit['dimension']}={subspace_hit['key']}` "
+                f"变动 {subspace_hit['delta_display']}（{subspace_hit['pct_change_display']}）{offset_note}{s2_note}。"
+            )
+        else:
+            dir_cn = "下降" if direction == "drop" else "上升"
+            top_hint = ""
+            if rca.get("top_drivers"):
+                d0 = rca["top_drivers"][0]
+                top_hint = f"；最大贡献项 `{d0['dimension']}={d0['key']}`（{d0['delta']}，占比 {d0['contribution_pct']}）"
+            if rca.get("second_order_drivers"):
+                s0 = rca["second_order_drivers"][0]
+                top_hint += f"，二阶下钻指向 `{s0['parent_filter']} → {s0['dimension']}={s0['key']}`（{s0['delta']}）"
+            if zscore_info is not None:
+                top_hint += f"（历史基线 Z-Score={zscore_info['z_score']:+.2f}σ）"
+            if annotating:
+                top_hint += f"。数据边界提示：{annotating[0].name}"
 
-        title = f"{rule.name}：{rule.metric} 环比{dir_cn} {_fmt_pct(growth)}"
-        if is_suppressed:
-            title = f"[已降噪] {title}（命中：{suppressing[0].name}）"
+            title = f"{rule.name}：{rule.metric} 环比{dir_cn} {_fmt_pct(growth)}"
+            if is_suppressed:
+                title = f"[已降噪] {title}（命中：{suppressing[0].name}）"
 
-        summary = (
-            f"基期（{rule.before.start}~{rule.before.end}）{_fmt_money(before_val, unit)} → "
-            f"本期（{rule.after.start}~{rule.after.end}）{_fmt_money(after_val, unit)}，"
-            f"变动 {_fmt_money(delta, unit)}（{_fmt_pct(growth)}）{top_hint}。"
-        )
+            summary = (
+                f"基期（{before_p.start}~{before_p.end}）{_fmt_money(before_val, unit)} → "
+                f"本期（{after_p.start}~{after_p.end}）{_fmt_money(after_val, unit)}，"
+                f"变动 {_fmt_money(delta, unit)}（{_fmt_pct(growth)}）{top_hint}。"
+            )
 
         alert = AlertRecord(
             id=alert_id,
@@ -388,8 +481,8 @@ class ProactiveSentinel:
             severity=severity,
             status=status,
             dedup_key=dedup_key,
-            before=rule.before,
-            after=rule.after,
+            before=before_p,
+            after=after_p,
             title=title,
             summary=summary,
             metrics_snapshot={
@@ -398,9 +491,11 @@ class ProactiveSentinel:
                 "delta": _fmt_money(delta, unit),
                 "pct_change": round(growth_f, 6),
                 "pct_change_display": _fmt_pct(growth),
-                "direction": direction,
+                "direction": eff_direction,
                 "before_observed_days": before_days,
                 "after_observed_days": after_days,
+                "zscore_baseline": zscore_info,
+                **win_meta,
             },
             rca=rca,
             suppressed_by=[ev.model_dump() for ev in suppressing],
@@ -420,9 +515,47 @@ class ProactiveSentinel:
             updated=now,
         )
 
+        if rule.auto_deep_research and severity == "P1" and not is_suppressed:
+            live_model = self._try_model()
+            dr = self.deep_researcher.research(alert, tenant_scope=principal.scope, model=live_model)
+            alert.deep_research = dr
+            alert.audit["llm_calls"] = dr.get("llm_calls", 0)
+
         # Suppressed alerts only record in-app digest (never spam Feishu!)
         channels = ["in_app"] if is_suppressed else list(rule.channels)
         return self._finalize_and_deliver(alert, channels, target_channel)
+
+    def _try_model(self) -> Model | None:
+        if self.model_factory is None:
+            return None
+        try:
+            return self.model_factory()
+        except Exception:
+            return None
+
+    def run_deep_research(
+        self,
+        alert_id: str,
+        *,
+        actor_principal: str,
+        model: Model | None = None,
+    ) -> dict[str, Any]:
+        raw = self.store.get_alert(alert_id)
+        if not raw:
+            raise KeyError(f"Alert not found: {alert_id}")
+        if actor_principal != "hq_analyst" and raw["principal"] != actor_principal:
+            raise PermissionError("无权操作其他租户权限范围的告警")
+        alert = AlertRecord.model_validate(raw)
+        principal = self.principals.resolve(alert.principal)
+        eff_model = model if model is not None else self._try_model()
+        dr = self.deep_researcher.research(alert, tenant_scope=principal.scope, model=eff_model)
+        raw["deep_research"] = dr
+        raw["updated"] = time.time()
+        raw.setdefault("audit", {}).setdefault("action_history", []).append(
+            {"actor": actor_principal, "action": "deep_research", "mode": dr["mode"], "timestamp": raw["updated"]}
+        )
+        self.store.save_alert(raw)
+        return {"alert": raw, "deep_research": dr}
 
     def _finalize_and_deliver(
         self,
@@ -501,6 +634,15 @@ class ProactiveSentinel:
         alert = AlertRecord.model_validate(raw)
         created_event: dict[str, Any] | None = None
         new_receipt: dict[str, Any] | None = None
+
+        if req.action == "deep_research":
+            dr_res = self.run_deep_research(alert_id, actor_principal=actor_principal)
+            return {
+                "alert": dr_res["alert"],
+                "ontology_event_created": None,
+                "feishu_receipt": None,
+                "deep_research": dr_res["deep_research"],
+            }
 
         if req.action == "repush_feishu":
             target = self.ontology.resolve_channel(alert.audit.get("rls_scope", []))

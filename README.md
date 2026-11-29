@@ -4,10 +4,10 @@
 
 本项目围绕 AI Agent 应用工程落地的五个核心命题构建，并在物理隔离的防泄漏评测框架下完成 **612 次真实模型消融实验（含首次解封保留集）**：
 
-1. **两级漏斗式主动看护 + 四层轻量业务本体（Two-Stage Proactive Funnel & Operational Ontology）**
-   - **四层声明式业务本体**（[`assets/semantics/business_ontology.yaml`](assets/semantics/business_ontology.yaml)）：实体与责任群路由（Entities & Ownership）+ 指标因果拆解树（Metric Causal Tree）+ 业务事件日历（Event Calendar）+ 常驻监控策略（Monitor Policies）。
-   - **L1 零成本感知与抗告警疲劳**：常驻守护器（`ProactiveScheduler`）以 **0 次 LLM 调用** 先过数据完整性门控（Data Health Gate，缺日阻断经营误报）与已知事件日历降噪（如黑五大促回调自动降级为静默简报），命中真异常后自动完成 **Shapley 两因素分解 + 本体引导一/二阶正交下钻** 并推送 **HMAC-SHA256 签名飞书交互卡片**；
-   - **L2 按需深潜与人工飞轮**：业务人员可从飞书卡片深链一键进入 Workbench 触发多步 LLM 假设检验，或将已知波动回流沉淀至业务本体事件日历。
+1. **对标标杆级 Data Agent 的两级主动看护 + 常驻数字员工协同（v0.4 Proactive Sentinel & Feishu Bot）**
+   - **动态水位与局部暗雷主动发现**（[`src/chatbi/proactive/watermark.py`](src/chatbi/proactive/watermark.py)）：支持动态锚定数仓最新完整分区水位（`rolling_mom` / `rolling_7d_wow` / `mtd_vs_prev`）、历史序列自适应 **Z-Score 基线**，以及大盘平稳时的 **子空间暗雷扫描（Subspace Spotlight，识别被正负抵消掩盖的区域/类目骤降）**；
+   - **L1 零成本分诊 $\rightarrow$ L2 结构化与非结构化融合深度研究**（[`src/chatbi/proactive/deep_research.py`](src/chatbi/proactive/deep_research.py)）：先过观测天数门控与四层业务本体事件日历降噪，命中重点异动后可一键升级 **Plan + ReAct 深度研究**——横向联立核查订单、客单、物流准时率、评价均分与取消率，对低分评价做**服务端隐私脱敏语义槽点聚合**，并融合经营规则知识库生成可执行行动建议；
+   - **常驻订阅式《智能经营洞察报告》与飞书双向机器人**（[`src/chatbi/proactive/briefing.py`](src/chatbi/proactive/briefing.py) / [`src/chatbi/notifications/feishu_bot.py`](src/chatbi/notifications/feishu_bot.py)）：支持按租户权限生成北极星指标经营简报并切换 **「仅管理层结论（Executive）」vs「含 AI 推理轨迹与 AST RLS SQL（Full Trace）」** 双粒度分享；支持飞书交互卡片按钮原地回调、沿告警线程（Thread）继承 RLS 追问、本地零公网 WebSocket 长连接及网页内置飞书交互仿真沙箱。
 2. **自适应双速编排（`AdaptiveOrchestrator`：固定流程 vs 自主循环的准确率-成本边界）**
    - 手写单步可控 Agent Harness（保留五节点固定工作流 `WorkflowRuntime` 等价对照），协同 **确定性指标/跨期编译（Fast Path）** 与 **可证伪假设驱动的二阶正交归因循环（`InvestigationRuntime`）**，通过实时 `prompt_tokens` 收尾预留机制防止上下文膨胀超时。
 3. **双路混合检索与外键图闭包（Hybrid RAG + FK Graph Closure）**

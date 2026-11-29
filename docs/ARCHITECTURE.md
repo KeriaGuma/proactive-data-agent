@@ -6,10 +6,11 @@
 1. **高频监控不能烧大模型 Token**：企业每天有数十条核心经营监控规则，若每次巡检都拉起多轮 ReAct Agent，不仅 Token 账单高昂，还会在上游数仓延迟（月底缺天）或已知大促回调（如黑五次月自然回落）时产生严重的**告警疲劳（Alert Fatigue）**。
 2. **单轮确定性问数与多步异动归因需要不同执行范式**：单轮标准问数走编译快路径延迟最低、零扇出错误；而面对**跨期异动归因**（如“7 月相比 8 月 GMV 为什么下跌？”），固定工作流只能平铺一阶维度（二阶交叉根因召回率为 `0%`），必须由自主 Agent 根据一阶数据信号动态挑选头部异动项向正交维度做 `depth=2` 子集下钻。
 
-因此系统设计为三级协同架构：
-- **L1 常驻主动看护层（`ProactiveSentinel`，0 LLM 调用）**：先过确定性 **数据完整性门控**（观测天数不足阈值仅发 P2 数据质量提示，阻断经营误报）与 **四层业务本体事件日历**（命中已知活动自动降级为静默简报），真异常再按本体因果拆解树执行 **Shapley 两因素对称分解 + 一/二阶正交下钻**，生成带审计哈希与 HMAC-SHA256 签名的飞书交互卡片。
-- **L2 Fast Path（`AdaptiveOrchestrator` 快路径）**：面向单期/两期已建模指标，优先通过 `Catalog.compile` / `compile_comparison` 直接生成粒度安全的 SQL，结合状态机歧义门控（`AmbiguityGate`），兼顾低 Token 与零清晰题误反问。
-- **L2 Deep Investigation Path（`InvestigationRuntime` 深潜路径）**：面向复杂异动归因，提供受控动作空间（`analyze_overview` -> `register_hypothesis` -> `analyze_dimension(parent_artifact, focus_key)` -> `test_hypothesis`），并基于实时 `prompt_tokens` 动态预留收尾预算，杜绝半途耗尽预算无交付。
+因此系统设计为四级闭环架构（v0.4）：
+- **L1 常驻动态感知与暗雷扫描（`ProactiveSentinel` + `watermark.py`，0 LLM 调用）**：自动锚定数仓最新分区水位计算滚动窗口与历史 **Z-Score**，先过 **数据完整性门控** 与 **四层业务本体事件日历降噪**；即使大盘总体平稳，仍通过 **Subspace Spotlight** 主动检出被反向波动抵消掩盖的区域/品类暴跌暗雷。
+- **L1.5 跨指标与非结构化融合深度研究（`ProactiveDeepResearcher`）**：对高优异动按 Plan+ReAct 横向联立核查 `orders`/`aov`/`on_time_rate`/`avg_review`/`cancel_rate`，并在服务端对低分评论做**隐私安全脱敏主题统计（零单条 PII 暴露）** + 经营规则手册 RAG 对齐，产出根因结论与行动建议。
+- **常态化经营洞察报告与飞书双向协同（`ExecutiveBriefingEngine` + `FeishuBotService`）**：支持定时/按需订阅北极星经营报告并切换 **「仅管理层结论」与「含 AI 推理轨迹及 AST RLS SQL」** 双分享粒度；支持飞书交互卡片按钮原地回调、沿告警消息串（Thread）继承租户 RLS 上下文追问及本地 WebSocket 长连接接入。
+- **L2 双速交互编排（`AdaptiveOrchestrator` / `InvestigationRuntime`）**：面向探索式问数与多轮可证伪假设下钻，支持从主动告警一键携带 `AnalysisGoal` 接力深潜。
 
 ---
 
