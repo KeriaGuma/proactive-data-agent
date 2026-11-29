@@ -30,12 +30,13 @@
 - **消除 Chasm Trap 1:N 乘法放大（`sql_ast.py`）**：递归扫描所有 CTE、子查询与外层 `SELECT`，根据 `schema_graph` 中的 `one_to_many_fact` 与 `parent_key` 判断某作用域是否直接连接了 $\ge 2$ 张未按父主键预聚合的 `1:N` 事实表（如 `order_items` + `order_payments`）；严格区分普通 `SELECT DISTINCT *`（仍为明细粒度）与 `GROUP BY order_id` / `DISTINCT ON (order_id)`（已收敛至父实体粒度），在查库前拦截乘法失真并给出修复提示。
 - **零拷贝多租户 AST 行级隔离（RLS）及遮蔽防御（`database.py`）**：将受保护物理表自动重写为 `__rls_<table>` 过滤视图；**显式拦截定义与物理底表同名的用户 CTE（如 `WITH orders AS (SELECT * FROM orders)`）及保留前缀 `__rls_`**，彻底封堵同名作用域遮蔽绕过。
 - **列级 PII 脱敏（Column RBAC）及结构体投影防御**：对非全局角色，除拦截显式敏感列（邮编/城市/评论正文）与受保护表 `SELECT *` 外，还**静态阻断 DuckDB 整行结构体引用（如 `SELECT c FROM customers c`）、`TABLE customers` 简写及动态 `COLUMNS('.*')` 通配表达式**，并为无聚合明细查询自动注入 `LIMIT 1000`。
-- **分析产物与交付契约解耦（`output.py`）**：大表完整存入 SQLite WAL Artifact 库（向 LLM 仅返回轻量预览与引用 ID），交付层按查询前锁定的 `OutputPlan` 做确定性列投影，并拒绝在已被错误 `LIMIT` 截断的子集上二次重排。
+- **分析产物与交付契约解耦（`output.py` / `tools.py`）**：大表完整存入 SQLite WAL Artifact 库（向 LLM 仅返回轻量预览与引用 ID），交付层按查询前锁定的 `OutputPlan` 做确定性列投影，拒绝在已被错误 `LIMIT` 截断的子集上二次重排；当查询 SQL 附带订单量、分母等核验辅助列时，系统自动将其剥离至 `supporting_evidence` 折叠面板，保证主交付表契约严格对齐且不丢失业务核对证据。
 
 ---
 
-## 4. 认证边界、确定性缓存与可执行技能（Executable Skills）
+## 4. 认证边界、双层缓存（KV Prefix + Execution Memoization）与可执行技能
 
 - **认证与 Web 安全边界（`auth.py` / `app.py`）**：内置常量时间 `scrypt` 密码校验与 HMAC-SHA256 会话令牌（支持 `CHATBI_STRICT_AUTH=1` 强制鉴权模式，禁用明文请求头伪造身份），全站启用严格 `Content-Security-Policy` 并对前端渲染做全量 HTML 转义。
+- **推理层静态前缀 KV 缓存（`cached_planned`）**：将去重紧凑化表结构、全局业务规则与固定工具 Schema 锁定在消息序列最前端，将问题相关的动态 Hybrid RAG 证据块后置，并在高步数（$\ge 6$ 步）时仅折叠中段历史保留静态头部。在 `dev` 全量 96 案例实测中，服务端 Prompt Cache 命中率达 **`94.4%–96.0%`**，将 `dev-clear` 准确率推升至 **`100.0%（48/48，p=0.031）`** 的同时使等效计费 Token 再降 **`58.1%–74.9%`**。
 - **执行层确定性 Memoization（`ExecutionCache`）**：早期实验显示让 LLM 主动传参复用历史结果的命中率为 `0%`。现将缓存下沉至工具执行层，按 `(normalized_plan_or_ast, semantic_hash, data_identity, tenant_scope)` 自动命中，数据文件或租户权限变化时自动失效。
 - **零模型技能重放（`skills.py`）**：将验证通过的问数或二阶归因路径抽取为参数化 Skill 蓝图，跨周/跨月复盘时 **0 次模型调用** 确定性重算，同时实时套用调用者本人的 AST RLS 与 Column RBAC 权限。

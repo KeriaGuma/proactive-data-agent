@@ -337,7 +337,8 @@ def create_app(
             try:
                 model = llm_factory()
                 db = Database(db_loc, tenant_scope=principal.scope, rls_policies=cat.rls_policies, restricted_columns=cat.restricted_columns)
-                tools = Tools(db, cat, store, knowledge_dir=k_dir, retriever=retriever, on_event=push_event)
+                exec_policy = os.getenv("CHATBI_EXECUTION_POLICY", "cached_planned")
+                tools = Tools(db, cat, store, knowledge_dir=k_dir, retriever=retriever, policy=exec_policy, on_event=push_event)
                 orchestrator = AdaptiveOrchestrator(model, tools, store, on_event=push_event)
                 orchestrator.handle(
                     sid,

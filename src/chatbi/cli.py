@@ -28,7 +28,7 @@ def _build_tools(
     *,
     semantic_mode: str = "checked",
     enforce_output: bool = True,
-    policy: str = "planned",
+    policy: str = "cached_planned",
     context_mode: str = "hybrid",
     scope_values: list[str] | None = None,
 ) -> tuple[Tools, Store, Catalog]:
