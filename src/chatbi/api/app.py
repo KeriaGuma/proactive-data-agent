@@ -5,13 +5,14 @@ import asyncio
 import contextlib
 import os
 import threading
+from datetime import date
 from pathlib import Path
 from typing import Callable, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 
 from chatbi.api.auth import Principal, PrincipalRegistry
 from chatbi.context.embeddings import Embedder, HTTPEmbedder
@@ -99,6 +100,14 @@ class CreateOntologyEventRequest(Strict):
     expected_direction: Literal["drop", "spike", "both"] = "both"
     suppress_alert: bool = True
     note: str = Field(default="", max_length=500)
+
+    @model_validator(mode="after")
+    def _validate_dates(self) -> CreateOntologyEventRequest:
+        s = date.fromisoformat(self.start)
+        e = date.fromisoformat(self.end)
+        if s > e:
+            raise ValueError("start date must be on or before end date")
+        return self
 
 
 def _enterprise_model_from_env() -> Model:
@@ -466,8 +475,12 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Skill not found: {skill_id}")
         db = Database(db_loc, tenant_scope=principal.scope, rls_policies=cat.rls_policies, restricted_columns=cat.restricted_columns)
         tools = Tools(db, cat, store, knowledge_dir=k_dir, retriever=retriever)
+        raw_sid = uid("skill_run")
+        scoped_sid = scoped_session_id(principal.username, raw_sid)
         try:
-            return execute_skill(skill, params or SkillRunParams(), tools, store)
+            out = execute_skill(skill, params or SkillRunParams(), tools, store, session_id=scoped_sid)
+            out["session_id"] = raw_sid
+            return out
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

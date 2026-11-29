@@ -71,3 +71,42 @@ def compare(actual: Table, expected: Table, ordered: bool = False, column_mode: 
         if rows_equal(projected, expected.rows, ordered):
             return {"passed": True, "reason": "matched", "column_alignment": list(positions)}
     return {"passed": False, "reason": "values"}
+
+
+def compare_superset(actual: Table, expected: Table, ordered: bool = False) -> dict:
+    """Read-only diagnostic: check if all expected columns appear with exact values inside a wider actual table."""
+    if not actual.complete or not expected.complete:
+        return {"superset_matched": False, "reason": "incomplete_result"}
+    if len(actual.columns) <= len(expected.columns) or len(actual.columns) > 8:
+        return {"superset_matched": False, "reason": "column_count_out_of_scope"}
+    if len(actual.rows) != len(expected.rows):
+        return {"superset_matched": False, "reason": "row_count"}
+    if any(len(row) != len(actual.columns) for row in actual.rows):
+        return {"superset_matched": False, "reason": "malformed_row"}
+    k = len(expected.columns)
+    for positions in itertools.permutations(range(len(actual.columns)), k):
+        projected = [[row[i] for i in positions] for row in actual.rows]
+        if rows_equal(projected, expected.rows, ordered):
+            pos_set = set(positions)
+            return {
+                "superset_matched": True,
+                "matched_columns": [actual.columns[i] for i in positions],
+                "extra_columns": [c for idx, c in enumerate(actual.columns) if idx not in pos_set],
+            }
+    return {"superset_matched": False, "reason": "values"}
+
+
+def classify_failure(record: dict, superset: dict | None = None) -> str:
+    """Structured Error Taxonomy for non-passing evaluation cases (never alters primary pass/fail)."""
+    if record.get("passed"):
+        return "passed"
+    reason = str(record.get("reason") or record.get("status") or "unknown")
+    if reason == "budget_exhausted" or record.get("status") == "budget_exhausted":
+        return "budget_exhausted"
+    if "no_progress" in reason:
+        return "loop_or_no_progress"
+    if reason == "columns" and superset and superset.get("superset_matched"):
+        return "extra_supporting_columns"
+    if (record.get("unresolved_ambiguities", 0) > record.get("unresolved_covered", 0)) or record.get("unmatched_questions", 0) > 0:
+        return "clarification_gap"
+    return "calculation_mismatch"

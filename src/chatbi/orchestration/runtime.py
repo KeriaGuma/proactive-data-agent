@@ -77,6 +77,11 @@ class Runtime:
                 f"\n当前会话受行级安全策略（RLS）约束：{scope.dimension} 仅限 {scope.allowed_values}，"
                 "所有统计与占比分母仅代表当前授权范围，不得表述为全公司全量。"
             )
+        if getattr(self.tools, "is_cached_planned", False):
+            prompt += (
+                '\n日期边界规则：“至 X 月 Y 日（含）”须换算为不含结束日 end=Y+1（例如“2018年1月1日至8月31日”须填 start="2018-01-01", end="2018-09-01"）。'
+                "\n主交付表与支撑列分层：查询 SQL 中可保留分母、订单量或筛选阈值列供核验，但声明 output（主交付表）时只包含用户问题直接要求的维度与目标指标列，其余辅助列由系统自动归入 supporting_evidence 供核对。"
+            )
         if self.tools.semantic_mode == "text":
             prompt = prompt.replace(
                 "单期标准指标优先调用 execute_sql(plan=...)；可加指标的两期对比/增长率/贡献率优先调用 execute_comparison(...)。",
@@ -129,10 +134,15 @@ class Runtime:
                     "previous_final": final_ctx,
                     "previous_question": prev_q,
                 }
-                state.messages = [
-                    {"role": "system", "content": self.system_prompt()},
-                    {"role": "user", "content": "前序多轮状态: " + dumps(context)},
-                ]
+                if getattr(self.tools, "is_cached_planned", False):
+                    state.messages = [{"role": "system", "content": self.system_prompt()}]
+                    self.prime_static_context(state)
+                    state.messages.append({"role": "user", "content": "前序多轮状态: " + dumps(context)})
+                else:
+                    state.messages = [
+                        {"role": "system", "content": self.system_prompt()},
+                        {"role": "user", "content": "前序多轮状态: " + dumps(context)},
+                    ]
             else:
                 if clarification_id:
                     raise ValueError("会话不存在")
@@ -141,6 +151,8 @@ class Runtime:
                     question=message,
                     messages=[{"role": "system", "content": self.system_prompt()}],
                 )
+                if getattr(self.tools, "is_cached_planned", False):
+                    self.prime_static_context(state)
 
             state.messages.append({"role": "user", "content": message})
             if fresh_turn:
@@ -150,6 +162,9 @@ class Runtime:
                     state.messages.append(
                         {"role": "user", "content": "已绑定的用户输出契约: " + dumps(state.output_plan)}
                     )
+                if getattr(self.tools, "is_cached_planned", False):
+                    self.prime_dynamic_rag(state)
+                    state.workflow_data["prefix_messages"] = len(state.messages)
 
             if self.context_mode != "none" and not state.workflow_data.get("context_loaded"):
                 self.prime_context(state)
@@ -248,11 +263,100 @@ class Runtime:
         state.workflow_data["context_loaded"] = True
         state.workflow_data["context_hash"] = hashlib.sha256(serialized.encode()).hexdigest()
 
+    def prime_static_context(self, state: State) -> None:
+        """Static, tenant-shared compact prefix placed immediately after system prompt for cross-query prompt caching."""
+        schema_obs = self.tools.call(state, "inspect_schema", {})
+        compact_tables: dict[str, list[str]] = {}
+        cols_obs = schema_obs.get("columns") or []
+        if isinstance(cols_obs, list):
+            for c in cols_obs:
+                if isinstance(c, dict) and "table" in c and "column" in c:
+                    compact_tables.setdefault(c["table"], []).append(f"{c['column']}:{c.get('type', '')}")
+        elif isinstance(cols_obs, dict):
+            for tbl, cols in cols_obs.items():
+                compact_tables[tbl] = [f"{c['name']}:{c['type']}" if isinstance(c, dict) and "name" in c else str(c) for c in cols]
+        context = {
+            "schema": {"dialect": schema_obs.get("dialect"), "tables": {t: ",".join(cs) for t, cs in compact_tables.items()}},
+            "semantics": self.tools.catalog.compact_context(include_sql=self.tools.semantic_mode == "text"),
+        }
+        serialized = json.dumps(context, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        state.messages.append({"role": "user", "content": "企业静态上下文：\n" + serialized})
+        state.workflow_data["context_loaded"] = True
+        state.workflow_data["context_hash"] = hashlib.sha256(serialized.encode()).hexdigest()
+
+    def prime_dynamic_rag(self, state: State) -> None:
+        """Append question-specific Hybrid RAG evidence and cross-source index after the immutable static prefix."""
+        payload: dict = {}
+        if self.context_mode == "hybrid" and self.tools.retriever is not None:
+            bundle = self.tools.retriever.retrieve(state.question)
+            for ch in bundle.knowledge_chunks:
+                citation = {k: ch[k] for k in ("chunk_id", "doc_id", "title", "heading", "lines", "doc_sha256")}
+                if citation not in state.rag_citations:
+                    state.rag_citations.append(citation)
+            if bundle.knowledge_chunks:
+                payload["knowledge_chunks"] = [
+                    {"chunk_id": c["chunk_id"], "heading": c["heading"], "lines": c["lines"], "content": c["content"]}
+                    for c in bundle.knowledge_chunks
+                ]
+            if bundle.few_shot_examples:
+                payload["verified_few_shots"] = [
+                    {"id": f["id"], "question": f["question"], "corrected_sql": f["corrected_sql"], "note": f["note"]}
+                    for f in bundle.few_shot_examples
+                ]
+            state.workflow_data["retrieval_trace"] = bundle.retrieval_trace
+            self.store.event(state, {"type": "context_retrieved", "trace": bundle.retrieval_trace})
+            self.emit(state, "context_retrieved", bundle.retrieval_trace)
+        if self.tools.cross_requested(state):
+            payload["registered_sources"] = self.tools.source_registry().index()
+        if payload:
+            serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            state.messages.append({"role": "user", "content": "本轮动态检索证据:\n" + serialized})
+
+    def _budget_tokens(self, state: State) -> int:
+        if getattr(self.tools, "is_cached_planned", False):
+            return int(state.workflow_data.get("effective_tokens", 0))
+        return state.tokens
+
+    def _maybe_compact_turn(self, state: State) -> None:
+        """In-turn boundary compaction for high-step runs (>=6 steps); leaves normal runs untouched for cache stability."""
+        if not getattr(self.tools, "is_cached_planned", False) or state.steps < 6 or (state.steps - 6) % 4 != 0:
+            return
+        if state.workflow_data.get("compacted_at_step") == state.steps:
+            return
+        prefix_len = int(state.workflow_data.get("prefix_messages", 4))
+        if len(state.messages) - prefix_len <= 6:
+            return
+        head = state.messages[:prefix_len]
+        tail = state.messages[-4:]
+        middle = state.messages[prefix_len:-4]
+        recent_errors = []
+        for m in middle:
+            if m.get("role") == "tool":
+                try:
+                    obs = json.loads(m.get("content") or "{}")
+                    if isinstance(obs, dict) and obs.get("error"):
+                        recent_errors.append(str(obs["error"])[:240])
+                except Exception:
+                    pass
+        summary = {
+            "folded_messages": len(middle),
+            "artifacts": state.artifacts[-8:],
+            "plans": state.plans[-4:],
+            "clarifications": state.clarifications[-4:],
+            "recent_errors": recent_errors[-4:],
+        }
+        state.messages = head + [{"role": "user", "content": "本轮前序步骤压缩摘要：" + json.dumps(summary, ensure_ascii=False, separators=(",", ":"))}] + tail
+        state.workflow_data["compacted_at_step"] = state.steps
+        ev = {"type": "context_compacted", "step": state.steps, "folded_messages": len(middle), "artifacts": len(state.artifacts)}
+        self.store.event(state, ev)
+        self.emit(state, "context_compacted", ev)
+
     def step(self, state: State, begin: float, previous_elapsed: float) -> None:
         state.elapsed = previous_elapsed + time.monotonic() - begin
-        if state.steps >= self.limits.steps or state.tokens >= self.limits.tokens or state.elapsed >= self.limits.seconds:
+        if state.steps >= self.limits.steps or self._budget_tokens(state) >= self.limits.tokens or state.elapsed >= self.limits.seconds:
             state.status = Status.EXHAUSTED
             return
+        self._maybe_compact_turn(state)
         reply = self.model_reply(state, self.tools.schemas(None, state=state), begin, previous_elapsed)
         if reply is None:
             return
@@ -266,7 +370,7 @@ class Runtime:
         name = call["function"]["name"]
         self.emit(state, "model_step", {"step": state.steps, "tool": name})
         try:
-            if state.tokens > self.limits.tokens or previous_elapsed + time.monotonic() - begin >= self.limits.seconds:
+            if self._budget_tokens(state) > self.limits.tokens or previous_elapsed + time.monotonic() - begin >= self.limits.seconds:
                 state.status = Status.EXHAUSTED
                 observation = {"error": "模型调用耗尽预算，动作未执行"}
             else:
@@ -306,7 +410,7 @@ class Runtime:
 
     def model_reply(self, state: State, schemas: list[dict], begin: float, previous_elapsed: float, instruction: str | None = None, cap: int | None = None):
         state.elapsed = previous_elapsed + time.monotonic() - begin
-        if state.steps >= self.limits.steps or state.tokens >= self.limits.tokens or state.elapsed >= self.limits.seconds:
+        if state.steps >= self.limits.steps or self._budget_tokens(state) >= self.limits.tokens or state.elapsed >= self.limits.seconds:
             state.status = Status.EXHAUSTED
             return None
         input_messages = list(state.messages)
@@ -318,7 +422,7 @@ class Runtime:
             reply = self.model.complete(
                 input_messages,
                 schemas,
-                min(cap or self.limits.call_tokens, self.limits.tokens - state.tokens),
+                min(cap or self.limits.call_tokens, self.limits.tokens - self._budget_tokens(state)),
                 self.limits.seconds - state.elapsed,
             )
         except (httpx.TransportError, httpx.HTTPStatusError) as e:
@@ -333,18 +437,26 @@ class Runtime:
                 return None
             raise
         state.tokens += reply.tokens
+        usage = reply.usage or {}
+        if "prompt_tokens" in usage:
+            cached = usage.get("prompt_cache_hit_tokens", (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+            eff_delta = max(0, usage.get("prompt_tokens", 0) - cached) + usage.get("completion_tokens", 0)
+        else:
+            eff_delta = reply.tokens
+        state.workflow_data["effective_tokens"] = int(state.workflow_data.get("effective_tokens", 0)) + eff_delta
         self.store.event(
             state,
             {
                 "type": "model",
                 "usage": reply.usage,
                 "tokens": reply.tokens,
+                "effective_tokens": eff_delta,
                 "message": reply.message,
                 "node": state.workflow_node,
                 "latency_s": time.monotonic() - started,
             },
         )
-        if state.tokens > self.limits.tokens or previous_elapsed + time.monotonic() - begin >= self.limits.seconds:
+        if self._budget_tokens(state) > self.limits.tokens or previous_elapsed + time.monotonic() - begin >= self.limits.seconds:
             state.status = Status.EXHAUSTED
             return None
         return reply

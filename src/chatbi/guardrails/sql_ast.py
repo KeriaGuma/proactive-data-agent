@@ -62,39 +62,96 @@ def _select_predicates(select: exp.Select) -> list[exp.Expression]:
     return atoms
 
 
+def _direct_source_metas(
+    select: exp.Select,
+    entities: dict[str, Any],
+    cte_meta: dict[str, dict[str, Any]],
+) -> list[tuple[str, dict[str, Any]]]:
+    """Return (source_name, grain_meta) for direct tables and derived subqueries in FROM/JOIN."""
+    sources: list[tuple[str, dict[str, Any]]] = []
+    candidates: list[exp.Expression] = []
+    from_clause = select.args.get("from_")
+    if from_clause and from_clause.this is not None:
+        candidates.append(from_clause.this)
+    for join in select.args.get("joins", []):
+        if join.this is not None:
+            candidates.append(join.this)
+
+    for node in candidates:
+        if isinstance(node, exp.Table):
+            meta = entities.get(node.name) or cte_meta.get(node.name)
+            if meta:
+                sources.append((node.name, meta))
+        elif isinstance(node, exp.Subquery) and isinstance(node.this, exp.Select):
+            sub_name = node.alias_or_name or "_derived"
+            sub_meta = _infer_select_grain(node.this, entities, cte_meta, default_origin=sub_name)
+            sources.append((sub_name, sub_meta))
+    return sources
+
+
+def _infer_select_grain(
+    body: exp.Select,
+    entities: dict[str, Any],
+    cte_meta: dict[str, dict[str, Any]],
+    *,
+    default_origin: str = "_subquery",
+) -> dict[str, Any]:
+    group = body.args.get("group")
+    grouped_cols = {c.name for c in group.find_all(exp.Column)} if group else set()
+    distinct_node = body.args.get("distinct")
+    distinct_on = distinct_node.args.get("on") if isinstance(distinct_node, exp.Distinct) else None
+    distinct_on_cols = {c.name for c in distinct_on.find_all(exp.Column)} if distinct_on else set()
+
+    unagg_facts: list[tuple[str, dict[str, Any]]] = []
+    for sname, emeta in _direct_source_metas(body, entities, cte_meta):
+        if emeta.get("already_fanned_out"):
+            return {
+                "one_to_many_fact": True,
+                "already_fanned_out": True,
+                "parent_entity": emeta.get("parent_entity") or "root",
+                "joined_facts": emeta.get("joined_facts", [sname]),
+            }
+        if emeta.get("one_to_many_fact"):
+            pkey = emeta.get("parent_key")
+            if pkey and (grouped_cols == {pkey} or distinct_on_cols == {pkey}):
+                continue  # Properly pre-aggregated or DISTINCT ON(parent_key) to parent entity grain!
+            unagg_facts.append((sname, emeta))
+
+    if len(unagg_facts) >= 2:
+        by_parent: dict[str, list[str]] = {}
+        for sname, emeta in unagg_facts:
+            parent = emeta.get("parent_entity") or "root"
+            origin = emeta.get("origin", sname)
+            if origin not in by_parent.setdefault(parent, []):
+                by_parent[parent].append(origin)
+        for parent, origins in by_parent.items():
+            if len(origins) >= 2:
+                return {
+                    "one_to_many_fact": True,
+                    "already_fanned_out": True,
+                    "parent_entity": parent,
+                    "joined_facts": origins,
+                }
+    if len(unagg_facts) == 1:
+        sname, emeta = unagg_facts[0]
+        return {
+            "one_to_many_fact": True,
+            "parent_entity": emeta.get("parent_entity"),
+            "parent_key": emeta.get("parent_key"),
+            "origin": emeta.get("origin", sname or default_origin),
+        }
+    return {"one_to_many_fact": False}
+
+
 def _cte_grain_map(tree: exp.Expression, entities: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Infer whether a CTE remains an unaggregated 1:N fact stream or has been pre-aggregated to parent key."""
+    """Infer whether a CTE remains an unaggregated 1:N fact stream, pre-aggregated, or already fanned out."""
     cte_meta: dict[str, dict[str, Any]] = {}
     for cte in tree.find_all(exp.CTE):
         name = cte.alias_or_name
         body = cte.this
         if not isinstance(body, exp.Select):
             continue
-        direct = [t.name for t in _direct_tables_in_select(body)]
-        group = body.args.get("group")
-        grouped_cols = {c.name for c in group.find_all(exp.Column)} if group else set()
-        distinct_node = body.args.get("distinct")
-        distinct_on = distinct_node.args.get("on") if isinstance(distinct_node, exp.Distinct) else None
-        distinct_on_cols = {c.name for c in distinct_on.find_all(exp.Column)} if distinct_on else set()
-        # Check if CTE wraps a 1:N fact table without grouping/deduplicating strictly to parent_key
-        unagg_facts = []
-        for tname in direct:
-            emeta = entities.get(tname) or cte_meta.get(tname)
-            if emeta and emeta.get("one_to_many_fact"):
-                pkey = emeta.get("parent_key")
-                if pkey and (grouped_cols == {pkey} or distinct_on_cols == {pkey}):
-                    continue  # Properly pre-aggregated or DISTINCT ON(parent_key) to parent entity grain!
-                unagg_facts.append((tname, emeta))
-        if len(unagg_facts) == 1:
-            _, emeta = unagg_facts[0]
-            cte_meta[name] = {
-                "one_to_many_fact": True,
-                "parent_entity": emeta.get("parent_entity"),
-                "parent_key": emeta.get("parent_key"),
-                "origin": unagg_facts[0][0],
-            }
-        else:
-            cte_meta[name] = {"one_to_many_fact": False}
+        cte_meta[name] = _infer_select_grain(body, entities, cte_meta, default_origin=name)
     return cte_meta
 
 
@@ -155,27 +212,37 @@ def inspect_sql_semantics(
     cte_map = _cte_grain_map(tree, entities)
     fanout_detected = False
     for select in tree.find_all(exp.Select):
-        direct_tables = _direct_tables_in_select(select)
+        source_metas = _direct_source_metas(select, entities, cte_map)
         unagg_by_parent: dict[str, list[str]] = {}
-        for tbl in direct_tables:
-            meta = entities.get(tbl.name) or cte_map.get(tbl.name)
-            if meta and meta.get("one_to_many_fact"):
+        upstream_fanned: tuple[str, list[str]] | None = None
+        for sname, meta in source_metas:
+            if meta.get("already_fanned_out"):
+                upstream_fanned = (meta.get("parent_entity") or "root", meta.get("joined_facts", [sname]))
+            elif meta.get("one_to_many_fact"):
                 parent = meta.get("parent_entity") or "root"
-                origin = meta.get("origin", tbl.name)
+                origin = meta.get("origin", sname)
                 if origin not in unagg_by_parent.setdefault(parent, []):
                     unagg_by_parent[parent].append(origin)
-        for parent, joined_facts in unagg_by_parent.items():
-            if len(joined_facts) >= 2 and _has_row_sensitive_agg(select):
+        if _has_row_sensitive_agg(select):
+            if upstream_fanned is not None:
                 fanout_detected = True
                 add(
                     "join_fanout",
                     "failed",
-                    f"检测到 1:N 多事实表连接放大风险（Chasm Trap）：同一查询作用域直接连接了未按 {parent} 主键预聚合的 {joined_facts}，会导致 SUM/AVG/COUNT 乘法失真；请先在独立 CTE 中按主键预聚合或改用 EXISTS。",
+                    f"检测到 1:N 多事实表连接放大风险（Chasm Trap）：上游 CTE/子查询直接裸连了未按 {upstream_fanned[0]} 主键预聚合的 {upstream_fanned[1]}，外层聚合会导致 SUM/AVG/COUNT 乘法失真；请先分别按主键预聚合。",
                 )
+            for parent, joined_facts in unagg_by_parent.items():
+                if len(joined_facts) >= 2:
+                    fanout_detected = True
+                    add(
+                        "join_fanout",
+                        "failed",
+                        f"检测到 1:N 多事实表连接放大风险（Chasm Trap）：同一查询作用域直接连接了未按 {parent} 主键预聚合的 {joined_facts}，会导致 SUM/AVG/COUNT 乘法失真；请先在独立 CTE 中按主键预聚合或改用 EXISTS。",
+                    )
     if not fanout_detected:
         add("join_fanout", "passed", "所有 SELECT/CTE 作用域均未发现多张未预聚合 1:N 事实表裸连放大")
 
-    # 2. Mandatory Entity Status Filter Check across all scopes (CTE-aware!)
+    # 2. Mandatory Entity Status Filter Check across all scopes (CTE-aware & UNION-branch-aware!)
     requires_valid_orders = (
         (contract is not None and contract.metric in {"gmv", "item_sales", "orders", "buyers", "paid_amount", "aov"})
         or ("有效订单" in question and not any(w in question for w in ("含取消", "全部订单", "取消率")))
@@ -186,21 +253,58 @@ def inspect_sql_semantics(
 
     all_referenced_tables = {t.name for t in tree.find_all(exp.Table)} - set(cte_map)
     if requires_valid_orders and status_col and "orders" in all_referenced_tables:
-        all_excluded: set[str] = set()
-        any_mentioned = False
-        for select in tree.find_all(exp.Select):
-            scope_tables = {t.name for t in _direct_tables_in_select(select)}
-            if "orders" in scope_tables or (scope_tables & set(cte_map)):
-                exc, ment = _status_excluded_in_atoms(_select_predicates(select), status_col)
-                all_excluded |= exc
-                any_mentioned = any_mentioned or ment
-        if required_excluded <= all_excluded:
+        cte_excluded: dict[str, set[str]] = {}
+        cte_touches_orders: set[str] = set()
+        for cte in tree.find_all(exp.CTE):
+            cname = cte.alias_or_name
+            cbody = cte.this
+            if not isinstance(cbody, exp.Select):
+                continue
+            c_tables = {t.name for t in cbody.find_all(exp.Table)}
+            if "orders" in c_tables or (c_tables & cte_touches_orders):
+                cte_touches_orders.add(cname)
+                inherited: set[str] = set()
+                for ref in c_tables & cte_touches_orders:
+                    if ref != cname:
+                        inherited |= cte_excluded.get(ref, set())
+                own_exc, _ = _status_excluded_in_atoms(_select_predicates(cbody), status_col)
+                cte_excluded[cname] = inherited | own_exc
+
+        # Check top-level query branches (each UNION branch must independently exclude invalid statuses)
+        top_branches: list[exp.Select] = []
+        stack: list[exp.Expression] = [tree]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, exp.Union):
+                stack.append(cur.expression)
+                stack.append(cur.this)
+            elif isinstance(cur, exp.Select):
+                top_branches.append(cur)
+
+        branch_results: list[tuple[set[str], bool]] = []
+        for branch in top_branches:
+            b_tables = {t.name for t in branch.find_all(exp.Table)}
+            if "orders" not in b_tables and not (b_tables & cte_touches_orders):
+                continue
+            b_exc: set[str] = set()
+            b_ment = False
+            for ref in b_tables & cte_touches_orders:
+                b_exc |= cte_excluded.get(ref, set())
+                if cte_excluded.get(ref):
+                    b_ment = True
+            for sel in [branch, *branch.find_all(exp.Select)]:
+                exc, ment = _status_excluded_in_atoms(_select_predicates(sel), status_col)
+                b_exc |= exc
+                b_ment = b_ment or ment
+            branch_results.append((b_exc, b_ment))
+
+        if branch_results and all(required_excluded <= b_exc for b_exc, _ in branch_results):
             add("mandatory_entity_filter", "passed", f"已在查询作用域中排除无效状态 {sorted(required_excluded)}")
-        elif not any_mentioned:
+        elif any(not b_ment for _, b_ment in branch_results):
             add(
                 "mandatory_entity_filter",
                 "failed",
-                f"当前指标或问题要求有效订单，但整棵 SQL 语法树（含 CTE）均未对 orders.{status_col} 排除 {sorted(required_excluded)}",
+                f"当前指标或问题要求有效订单，但存在查询分支未对 orders.{status_col} 排除 {sorted(required_excluded)}",
             )
         else:
             add("mandatory_entity_filter", "not_covered", f"已包含 {status_col} 条件，但表达式形态未静态证明等价")

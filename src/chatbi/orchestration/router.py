@@ -17,7 +17,8 @@ _INVESTIGATION_CUES = re.compile(
     r"(调查|归因|为什么(?:下降|上升|增长|减少|下跌|波动|变化)|原因拆解|下钻分析|异动分析|root\s*cause|investigate)",
     re.I,
 )
-_MONTH_PAIR = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月.*?(?:相比|对比|与|和|至|到)\s*(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月")
+_MONTH_PAIR_CN = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月.*?(?:相比|对比|与|和|至|到|vs\.?)\s*(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月", re.I)
+_MONTH_PAIR_ISO = re.compile(r"(\d{4})\s*[-/]\s*(\d{1,2})(?!\s*[-/]\s*\d).*?(?:相比|对比|与|和|至|到|vs\.?)\s*(?:(\d{4})\s*[-/]\s*)?(\d{1,2})(?!\s*[-/]\s*\d)", re.I)
 
 
 class RouteDecision(Strict):
@@ -34,7 +35,7 @@ def _next_month(year: int, month: int) -> str:
 def _infer_investigation_goal(message: str, explicit_goal: AnalysisGoal | None = None) -> AnalysisGoal | None:
     if explicit_goal is not None:
         return explicit_goal
-    m = _MONTH_PAIR.search(message)
+    m = _MONTH_PAIR_CN.search(message) or _MONTH_PAIR_ISO.search(message)
     if not m:
         return None
     y1, m1 = int(m.group(1)), int(m.group(2))

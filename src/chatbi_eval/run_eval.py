@@ -44,6 +44,15 @@ ARMS = {
         "enforce_output": True,
         "ambiguity_gate": True,
     },
+    "adaptive_agent_cached_planned": {
+        "name": "adaptive_agent_cached_planned",
+        "runner": "agent",
+        "semantic_mode": "checked",
+        "context_mode": "hybrid",
+        "policy": "cached_planned",
+        "enforce_output": True,
+        "ambiguity_gate": True,
+    },
 }
 
 

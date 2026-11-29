@@ -347,7 +347,7 @@ class Store:
                 "INSERT INTO proactive_alerts(id, run_id, monitor_id, principal, alert_type, severity, status, dedup_key, payload, created, updated) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(dedup_key) DO UPDATE SET "
-                "run_id=excluded.run_id, alert_type=excluded.alert_type, severity=excluded.severity, "
+                "id=excluded.id, run_id=excluded.run_id, alert_type=excluded.alert_type, severity=excluded.severity, "
                 "status=excluded.status, payload=excluded.payload, updated=excluded.updated",
                 (
                     alert["id"],

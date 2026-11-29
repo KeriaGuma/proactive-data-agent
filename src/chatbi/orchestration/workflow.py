@@ -117,7 +117,7 @@ class WorkflowRuntime(Runtime):
                 "前序澄清：" + dumps(state.clarifications)
             )
             names = ["execute_sql"]
-            if self.tools.policy == "planned" and self.tools.semantic_mode != "text":
+            if self.tools.is_planned and self.tools.semantic_mode != "text":
                 names.append("execute_comparison")
                 if self.tools.cross_requested(state):
                     names.append("execute_cross_source")

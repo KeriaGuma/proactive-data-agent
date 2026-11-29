@@ -222,20 +222,21 @@ class ProactiveSentinel:
                 "data": db.identity(),
             }
         )
-        if not force:
-            existing = self.store.find_alert_by_dedup(dedup_key)
-            if existing is not None:
-                return {"monitor_id": rule.id, "outcome": "dedup_skipped", "alert_id": existing["id"]}
+        existing = self.store.find_alert_by_dedup(dedup_key)
+        if not force and existing is not None:
+            return {"monitor_id": rule.id, "outcome": "dedup_skipped", "alert_id": existing["id"]}
+        alert_id = existing["id"] if existing is not None else uid("alert")
 
         # Step 1: Data Health Gate (avoid false business alerts on incomplete periods)
         before_days = self._observed_days(db, rule.before)
         after_days = self._observed_days(db, rule.after)
         now = time.time()
+        created_at = float(existing.get("created", now)) if existing is not None else now
         target_channel = self.ontology.resolve_channel(principal.scope.allowed_values)
 
         if after_days < rule.min_observed_days:
             alert = AlertRecord(
-                id=uid("alert"),
+                id=alert_id,
                 run_id=run_id,
                 monitor_id=rule.id,
                 monitor_name=rule.name,
@@ -264,7 +265,7 @@ class ProactiveSentinel:
                     "ontology_hash": self.ontology.hash[:16],
                     "data_identity": db.identity(),
                 },
-                created=now,
+                created=created_at,
                 updated=now,
             )
             return self._finalize_and_deliver(alert, rule.channels, target_channel)
@@ -377,7 +378,7 @@ class ProactiveSentinel:
         )
 
         alert = AlertRecord(
-            id=uid("alert"),
+            id=alert_id,
             run_id=run_id,
             monitor_id=rule.id,
             monitor_name=rule.name,
@@ -415,7 +416,7 @@ class ProactiveSentinel:
                 "cache_hits": state.cache_hits,
                 "llm_calls": 0,
             },
-            created=now,
+            created=created_at,
             updated=now,
         )
 

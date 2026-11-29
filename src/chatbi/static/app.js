@@ -251,6 +251,15 @@
     return `<table class="data-grid"><thead>${head}</thead><tbody>${body}</tbody></table>`;
   }
 
+  function renderSupportingEvidence(sup) {
+    if (!sup || !Array.isArray(sup.omitted_columns) || !sup.omitted_columns.length) return "";
+    const cols = sup.omitted_columns.map((c) => esc(c)).join("、");
+    const note = sup.note ? `<p style="font-size:12px;color:#94a3b8;margin:6px 0">${esc(sup.note)}</p>` : "";
+    const tbl = renderTable(sup.preview_columns || [], sup.preview || []);
+    const src = sup.source_artifact ? `<div style="font-size:11px;color:#64748b;margin-top:4px">完整分析产物：<code>${esc(sup.source_artifact)}</code></div>` : "";
+    return `<details class="supporting-evidence" style="margin-top:10px"><summary style="cursor:pointer;font-size:13px">查看分母与支撑列（${cols}）</summary>${note}${tbl}${src}</details>`;
+  }
+
   function renderCitations(citations) {
     if (!citations || !citations.length) {
       citationView.textContent = "暂无引用";
@@ -331,6 +340,8 @@
           appendTrace(`STEP_${d.step}`, `Calling tool: ${d.tool}`);
         } else if (evName === "cache_hit") {
           appendTrace("CACHE_HIT", `${d.kind} (${d.cache_key})`);
+        } else if (evName === "context_compacted") {
+          appendTrace("COMPACT", `Step ${d.step}: folded ${d.folded_messages} messages`);
         } else if (evName === "hypothesis_update") {
           appendTrace("HYPOTHESIS", `${d.id} (${d.kind}) -> ${d.status}`);
         } else if (evName === "awaiting_user") {
@@ -351,7 +362,9 @@
             appendMessage("agent", `<strong>查询完成</strong> · 共 ${esc(d.row_count)} 行（缓存命中 ${esc(d.cache_hits || 0)} 次）`);
             renderChart(d.columns, d.preview);
             artifactView.innerHTML =
-              renderTable(d.columns, d.preview) + (d.sql ? `<pre class="sql-box">${esc(d.sql)}</pre>` : "");
+              renderTable(d.columns, d.preview) +
+              renderSupportingEvidence(d.supporting_evidence) +
+              (d.sql ? `<pre class="sql-box">${esc(d.sql)}</pre>` : "");
             skillSaveRow.style.display = "flex";
             skillSaveStatus.textContent = "";
             feedbackBox.style.display = "block";

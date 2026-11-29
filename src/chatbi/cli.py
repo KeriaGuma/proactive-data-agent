@@ -100,7 +100,7 @@ def main(argv: list[str] | None = None) -> None:
     p_wrk.add_argument("--runner", choices=["agent", "workflow", "langgraph"], default="agent")
     p_wrk.add_argument("--semantic-mode", choices=["text", "checked"], default="checked")
     p_wrk.add_argument("--context-mode", choices=["hybrid", "full", "none"], default="hybrid")
-    p_wrk.add_argument("--execution-policy", choices=["legacy", "efficient", "planned"], default="planned")
+    p_wrk.add_argument("--execution-policy", choices=["legacy", "efficient", "planned", "cached_planned"], default="planned")
     p_wrk.add_argument("--no-output-contracts", action="store_true")
     p_wrk.add_argument("--no-ambiguity-gate", action="store_true")
 

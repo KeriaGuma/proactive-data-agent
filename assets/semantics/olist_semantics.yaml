@@ -569,7 +569,7 @@ contracts:
     dimensions: [month, buyer_state]
     grain_note: 订单粒度，按送达时间归属；重新计算分子分母，不能平均各州比率。
   avg_review:
-    base: (SELECT DISTINCT ON (order_id) * FROM order_reviews ORDER BY order_id,review_creation_date DESC NULLS LAST,review_answer_timestamp DESC NULLS LAST) r JOIN orders o USING (order_id)
+    base: (SELECT DISTINCT ON (order_id) order_id, review_score, review_creation_date, review_answer_timestamp FROM order_reviews ORDER BY order_id,review_creation_date DESC NULLS LAST,review_answer_timestamp DESC NULLS LAST) r JOIN orders o USING (order_id)
     expression: avg(r.review_score)
     where: 'true'
     time: r.review_creation_date

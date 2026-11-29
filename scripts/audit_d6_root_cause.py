@@ -159,6 +159,16 @@ def main() -> None:
     p.add_argument("--runs-root", type=Path, default=PROJECT_ROOT / "var/runs")
     p.add_argument("--results-dir", type=Path, default=PROJECT_ROOT / "evaluation/results")
     args = p.parse_args()
+    import sys
+    import duckdb
+    with duckdb.connect(args.database, read_only=True) as _chk:
+        _ord_cnt = _chk.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+    if _ord_cnt < 10_000:
+        print(
+            f"[WARNING] Database {args.database!r} has only {_ord_cnt} orders (synthetic demo DB). "
+            "Frozen Exp-2 trajectories were recorded on full Olist (~99,441 orders); Oracle recall will differ.",
+            file=sys.stderr,
+        )
 
     dev_tasks = load_investigation_tasks("dev")
     holdout_tasks = load_investigation_tasks("holdout", allow_holdout=True)

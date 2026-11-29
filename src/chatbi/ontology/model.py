@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from chatbi.contracts import Period, Strict
 from chatbi.engine.storage import fingerprint
@@ -51,6 +51,14 @@ class BusinessEvent(Strict):
     suppress_alert: bool = True
     note: str = ""
     source: Literal["yaml", "user_feedback"] = "yaml"
+
+    @model_validator(mode="after")
+    def _validate_date_window(self) -> BusinessEvent:
+        s = date.fromisoformat(self.start)
+        e = date.fromisoformat(self.end)
+        if s > e:
+            raise ValueError("start date must be on or before end date")
+        return self
 
     def overlaps_period(self, period: Period) -> bool:
         e_start = date.fromisoformat(self.start)

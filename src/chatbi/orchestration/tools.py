@@ -169,7 +169,7 @@ class Tools:
     ):
         if semantic_mode not in {"text", "checked"}:
             raise ValueError("未知语义模式")
-        if policy not in {"legacy", "efficient", "planned"}:
+        if policy not in {"legacy", "efficient", "planned", "cached_planned"}:
             raise ValueError("未知执行策略")
         # Automatically attach catalog RLS & column RBAC policies when tenant scope is restricted
         self.db = (
@@ -192,6 +192,14 @@ class Tools:
     def optimized(self) -> bool:
         return self.policy != "legacy"
 
+    @property
+    def is_planned(self) -> bool:
+        return self.policy in {"planned", "cached_planned"}
+
+    @property
+    def is_cached_planned(self) -> bool:
+        return self.policy == "cached_planned"
+
     def emit(self, state: State, event_name: str, data: dict) -> None:
         if self.on_event:
             self.on_event(StreamEvent(event=event_name, session_id=state.session_id, run_id=state.run_id, data=data))
@@ -213,29 +221,41 @@ class Tools:
 
     def schemas(self, names=None, state: State | None = None) -> list[dict]:
         automatic = names is None
-        if self.optimized and names is None:
-            names = set(SPECS)
-            if state and state.workflow_data.get("context_loaded"):
-                names -= {"inspect_schema", "lookup_semantics"}
+        if self.is_cached_planned and names is None:
+            # Fixed tool definitions across steps and questions to preserve exact-prefix prompt caching.
+            fixed = set(SPECS) - {"inspect_schema", "lookup_semantics"}
             if not self.retriever:
-                names.discard("retrieve_knowledge")
-            if not state or not any(
-                a.startswith(("query_", "comparison_", "planned_comparison_", "cross_source_", "delivery_"))
-                for a in state.artifacts
-            ):
-                names -= {"read_result", "finalize_analysis"}
-            if not state or len(state.workflow_data.get("compiled_query_artifacts", [])) < 2:
-                names.discard("compare_results")
-            if not self.knowledge_dir or not (self.knowledge_dir / "manifest.json").is_file():
-                names.discard("lookup_document")
-        schemas = tool_schemas(names)
-        if automatic and not self.cross_requested(state):
-            schemas = [s for s in schemas if s["function"]["name"] not in {"execute_cross_source", "lookup_document"}]
-        if self.semantic_mode == "text" or self.policy != "planned":
-            schemas = [s for s in schemas if s["function"]["name"] not in {"execute_cross_source", "execute_comparison"}]
-        elif automatic and state is not None and self.optimized:
-            if not any(w in state.question for w in ("比较", "同比", "环比", "两期", "增量", "增长", "变化", "比去年", "比上月", "贡献")):
-                schemas = [s for s in schemas if s["function"]["name"] != "execute_comparison"]
+                fixed.discard("retrieve_knowledge")
+            has_docs = bool(self.knowledge_dir and (self.knowledge_dir / "manifest.json").is_file())
+            if self.semantic_mode == "text":
+                fixed -= {"execute_comparison", "execute_cross_source"}
+            if not has_docs:
+                fixed -= {"lookup_document", "execute_cross_source"}
+            schemas = tool_schemas(fixed)
+        else:
+            if self.optimized and names is None:
+                names = set(SPECS)
+                if state and state.workflow_data.get("context_loaded"):
+                    names -= {"inspect_schema", "lookup_semantics"}
+                if not self.retriever:
+                    names.discard("retrieve_knowledge")
+                if not state or not any(
+                    a.startswith(("query_", "comparison_", "planned_comparison_", "cross_source_", "delivery_"))
+                    for a in state.artifacts
+                ):
+                    names -= {"read_result", "finalize_analysis"}
+                if not state or len(state.workflow_data.get("compiled_query_artifacts", [])) < 2:
+                    names.discard("compare_results")
+                if not self.knowledge_dir or not (self.knowledge_dir / "manifest.json").is_file():
+                    names.discard("lookup_document")
+            schemas = tool_schemas(names)
+            if automatic and not self.cross_requested(state):
+                schemas = [s for s in schemas if s["function"]["name"] not in {"execute_cross_source", "lookup_document"}]
+            if self.semantic_mode == "text" or not self.is_planned:
+                schemas = [s for s in schemas if s["function"]["name"] not in {"execute_cross_source", "execute_comparison"}]
+            elif automatic and state is not None and self.optimized:
+                if not any(w in state.question for w in ("比较", "同比", "环比", "两期", "增量", "增长", "变化", "比去年", "比上月", "贡献")):
+                    schemas = [s for s in schemas if s["function"]["name"] != "execute_comparison"]
 
         for schema in schemas:
             fname = schema["function"]["name"]
@@ -544,9 +564,22 @@ class Tools:
             delivered_id = obj.artifact
             out_table = Table.model_validate(item["table"])
             out_meta = None
+            supporting = None
             if self.enforce_output and state.output_plan is not None:
+                source_table = item["table"]
                 d_plan = delivery_plan(state.output_plan, item, obj.bindings)
                 out_table, out_meta = deliver(d_plan, item, self.catalog.metrics, self.catalog.dimension_ids)
+                kept_src = set((out_meta or {}).get("source_columns") or out_table.columns)
+                omitted = list((out_meta or {}).get("omitted_columns") or [c for c in source_table["columns"] if c not in kept_src])
+                if omitted:
+                    supporting = {
+                        "source_artifact": obj.artifact,
+                        "omitted_columns": omitted,
+                        "preview_columns": list(source_table["columns"]),
+                        "preview": source_table["rows"][:20],
+                        "row_count": len(source_table["rows"]),
+                        "note": "主交付表仅含目标列；分母、样本量或筛选支撑列保存在完整分析产物中，供核对。",
+                    }
                 delivered_id = self.store.put(
                     state,
                     "delivery",
@@ -562,6 +595,7 @@ class Tools:
                         "output_plan": d_plan.model_dump(),
                         "output_origin": state.output_origin,
                         "delivery": out_meta,
+                        **({"supporting_evidence": supporting} if supporting else {}),
                     },
                 )
             state.final = {
@@ -578,6 +612,7 @@ class Tools:
                 "cache_hits": state.cache_hits,
                 "output_plan": state.output_plan.model_dump() if state.output_plan else None,
                 "unverified_note": obj.note,
+                **({"supporting_evidence": supporting} if supporting else {}),
             }
             state.status = Status.COMPLETED
             return {"delivered": delivered_id, "columns": out_table.columns, "row_count": len(out_table.rows)}

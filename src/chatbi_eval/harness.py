@@ -10,7 +10,7 @@ from pathlib import Path
 from chatbi.contracts import Status, Table
 from chatbi.engine.database import Database
 from chatbi.engine.storage import Store, dumps
-from chatbi_eval.judge import compare
+from chatbi_eval.judge import classify_failure, compare, compare_superset
 from chatbi_eval.reference import reference_sql
 from chatbi_eval.tasks import Simulator, agent_view
 
@@ -73,6 +73,7 @@ def evaluate_case(task: dict, version: str, arm: dict, database: str, output: Pa
             unknown_usage_calls=state["unknown_usage_calls"],
             runtime_s=round(state["elapsed"], 3),
         )
+        superset = None
         if state["status"] == Status.COMPLETED:
             stored = Store(state_db).get(sid, state["final"]["artifact"])
             actual = Table.model_validate(stored["table"])
@@ -80,14 +81,34 @@ def evaluate_case(task: dict, version: str, arm: dict, database: str, output: Pa
                 db = Database(database)
                 expected = db.execute(reference_sql(task["sql"], db.dialect))
             record.update(compare(actual, expected, task.get("order", False), column_mode="names" if version == "clear" else "values"))
+            superset = compare_superset(actual, expected, task.get("order", False)) if (not record["passed"] and record.get("reason") == "columns") else None
             record["result_columns"] = actual.columns
             record["result_rows"] = len(actual.rows)
         else:
             record["reason"] = state.get("error") or state["status"]
     except Exception as exc:
+        superset = None
         record.update(status="execution_error", error=f"{type(exc).__name__}: {str(exc)[:1200]}")
 
     record.update(simulator.metrics())
+    record["diagnostic"] = {"taxonomy": classify_failure(record, superset), **(superset or {})}
+    if state_db.exists():
+        events = Store(state_db).events(sid)
+        model_evs = [e for e in events if e.get("type") == "model"]
+        usage = [e.get("usage") or {} for e in model_evs]
+        prompt_total = sum(u.get("prompt_tokens", 0) for u in usage)
+        cached_total = sum(u.get("prompt_cache_hit_tokens", (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)) for u in usage)
+        s1 = usage[0] if usage else {}
+        s1_prompt = s1.get("prompt_tokens", 0)
+        s1_cached = s1.get("prompt_cache_hit_tokens", (s1.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+        record.update(
+            model_calls=len(model_evs),
+            prompt_tokens=prompt_total,
+            cached_prompt_tokens=cached_total,
+            uncached_prompt_tokens=max(0, prompt_total - cached_total),
+            step1_prompt_tokens=s1_prompt,
+            step1_cached_tokens=s1_cached,
+        )
     record["wall_s"] = round(time.monotonic() - started, 3)
     (output / "result.json").write_text(dumps(record) + "\n", encoding="utf-8")
     return record

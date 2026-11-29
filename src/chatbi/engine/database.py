@@ -184,22 +184,41 @@ def enforce_column_rbac(
     return sql
 
 
+def _select_is_scalar_or_grouped_agg(select: exp.Select) -> bool:
+    if select.args.get("group") is not None:
+        return True
+    for proj in select.selects:
+        for agg in proj.find_all(exp.AggFunc):
+            if agg.find_ancestor(exp.Select) is select and agg.find_ancestor(exp.Window) is None:
+                return True
+    return False
+
+
 def enforce_detail_limit(sql: str, detail_limit: int | None = 1000, dialect: str = "duckdb") -> str:
     """Automatically append LIMIT to unaggregated detail queries to prevent accidental full-table dumps."""
     if not detail_limit or detail_limit <= 0:
         return sql
     tree = sqlglot.parse_one(sql, read=dialect)
-    if not isinstance(tree, exp.Select):
+    if tree.args.get("limit") is not None:
         return sql
-    if tree.args.get("limit") is not None or tree.args.get("group") is not None:
-        return sql
-    has_outer_agg = any(
-        list(proj.find_all(exp.AggFunc))
-        for proj in tree.selects
-    )
-    if has_outer_agg:
-        return sql
-    return tree.limit(detail_limit).sql(dialect=dialect)
+    if isinstance(tree, exp.Select):
+        if _select_is_scalar_or_grouped_agg(tree):
+            return sql
+        return tree.limit(detail_limit).sql(dialect=dialect)
+    if isinstance(tree, exp.Union):
+        top_branches: list[exp.Select] = []
+        stack: list[exp.Expression] = [tree]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, exp.Union):
+                stack.append(cur.expression)
+                stack.append(cur.this)
+            elif isinstance(cur, exp.Select):
+                top_branches.append(cur)
+        if top_branches and all(_select_is_scalar_or_grouped_agg(b) for b in top_branches):
+            return sql
+        return tree.limit(detail_limit).sql(dialect=dialect)
+    return sql
 
 
 class Database:

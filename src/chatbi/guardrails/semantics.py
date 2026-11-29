@@ -104,6 +104,44 @@ class Catalog:
         }
         return payload if structured else {"text": yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)}
 
+    def compact_context(self, *, include_sql: bool = False) -> dict:
+        """Deduplicated static semantic catalog for cached_planned: preserves all business facts without duplicate SQL."""
+        cutoff = str(self.spec.end - timedelta(days=1))
+        metrics = []
+        for m in self.metrics.values():
+            entry: dict[str, Any] = {"id": m["id"], "name": m["name"], "definition": m["definition"]}
+            if m.get("aliases"):
+                entry["aliases"] = m["aliases"]
+            spec = self.contracts.get(m["id"])
+            if spec:
+                entry["dimensions"] = spec["dimensions"]
+                entry["grain_note"] = spec["grain_note"]
+            if include_sql and m.get("sql"):
+                entry["sql"] = m["sql"]
+            metrics.append(entry)
+        dims: dict[str, Any] = {}
+        for k, v in self.data.get("dimensions", {}).items():
+            if isinstance(v, dict) and len(v) > 10 and all(len(str(x)) <= 3 for x in v.keys()):
+                dims[k] = ",".join(v.keys())
+            else:
+                dims[k] = v
+        return {
+            "version": self.version,
+            "sha256": self.hash,
+            "meta": {
+                **self.data["meta"],
+                "currency": self.currency,
+                "data_cutoff": cutoff,
+                "effective_window": [str(self.spec.start), cutoff],
+            },
+            "customer": self.identity,
+            "rules": self.data["rules"],
+            "metrics": metrics,
+            "ambiguous_terms": self.data["ambiguous_terms"],
+            "dimensions": dims,
+            "supported_dimensions": list(self.compiler["dimension_sql"]),
+        }
+
     def check(self, plan: Plan) -> list[Check]:
         plan = self.normalize(plan)
         checks: list[Check] = []
