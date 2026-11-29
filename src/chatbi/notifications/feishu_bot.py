@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
+from collections import deque
 from typing import TYPE_CHECKING, Any, Callable
 
 from pydantic import Field
@@ -45,6 +47,20 @@ class FeishuThreadAskRequest(Strict):
     report_id: str | None = Field(default=None, max_length=120)
 
 
+class RateLimitExceeded(PermissionError):
+    pass
+
+
+def _parse_chat_principals(raw: str) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for item in (raw or "").split(","):
+        if ":" in item:
+            cid, prin = item.split(":", 1)
+            if cid.strip() and prin.strip():
+                mapping[cid.strip()] = prin.strip()
+    return mapping
+
+
 class FeishuBotService:
     """Handles Feishu webhook events, interactive card callbacks, and thread-contextual follow-up queries."""
 
@@ -59,6 +75,8 @@ class FeishuBotService:
         retriever: HybridRetriever | None = None,
         model_factory: Callable[[], Model] | None = None,
         verification_token: str | None = None,
+        chat_principals: dict[str, str] | None = None,
+        rate_limit_per_min: int = 10,
         workbench_base_url: str = "http://127.0.0.1:8010",
     ):
         self.database_path = database_path
@@ -71,23 +89,54 @@ class FeishuBotService:
         self.verification_token = (
             verification_token if verification_token is not None else os.getenv("FEISHU_VERIFICATION_TOKEN", "")
         ).strip()
+        self.chat_principals: dict[str, str] = (
+            dict(chat_principals)
+            if chat_principals is not None
+            else _parse_chat_principals(os.getenv("FEISHU_CHAT_PRINCIPALS", ""))
+        )
+        self.rate_limit_per_min = max(1, int(rate_limit_per_min))
+        self._rate_lock = threading.Lock()
+        self._rate_buckets: dict[str, deque[float]] = {}
         self.workbench_base_url = workbench_base_url
 
-    def _verify_token(self, payload: dict[str, Any]) -> None:
-        if not self.verification_token:
+    def _check_rate_limit(self, bucket_key: str) -> None:
+        now = time.monotonic()
+        with self._rate_lock:
+            q = self._rate_buckets.setdefault(bucket_key, deque())
+            while q and now - q[0] > 60.0:
+                q.popleft()
+            if len(q) >= self.rate_limit_per_min:
+                raise RateLimitExceeded(f"飞书追问触发频控上限（每分钟最多 {self.rate_limit_per_min} 次），请稍后再试")
+            q.append(now)
+
+    def _verify_token(self, payload: dict[str, Any], *, trusted_ws: bool = False) -> None:
+        if trusted_ws:
             return
+        if not self.verification_token:
+            raise PermissionError(
+                "Fail-Closed: 未配置 FEISHU_VERIFICATION_TOKEN，已拒绝外部 HTTP Webhook 请求（本地推荐使用 WebSocket 长连接模式）"
+            )
         tok = payload.get("token") or (payload.get("header") or {}).get("token") or ""
         if tok != self.verification_token:
             raise PermissionError("Feishu verification token mismatch")
+
+    def _resolve_chat_principal(self, chat_id: str | None) -> str:
+        if chat_id and chat_id in self.chat_principals:
+            return self.chat_principals[chat_id]
+        raise PermissionError(
+            f"未授权的飞书群组/会话（chat_id={chat_id or 'unknown'}）：请在 FEISHU_CHAT_PRINCIPALS 中显式绑定最小权限租户，禁止默认提权"
+        )
 
     def handle_card_action(
         self,
         payload: dict[str, Any],
         *,
         actor_override: str | None = None,
+        trusted_ws: bool = False,
     ) -> dict[str, Any]:
         """Process a Feishu Interactive Card button click and return in-place updated card + toast."""
-        self._verify_token(payload)
+        if actor_override is None:
+            self._verify_token(payload, trusted_ws=trusted_ws)
         action_block = payload.get("action") or {}
         val = action_block.get("value") or payload.get("value") or {}
         if isinstance(val, str):
@@ -102,7 +151,15 @@ class FeishuBotService:
         if not raw_alert:
             raise KeyError(f"Alert not found: {alert_id}")
 
-        actor = actor_override or str(val.get("principal") or raw_alert["principal"])
+        if actor_override is not None:
+            actor = actor_override
+        else:
+            chat_id = str((payload.get("context") or {}).get("open_chat_id") or payload.get("open_chat_id") or "")
+            actor = self._resolve_chat_principal(chat_id) if self.chat_principals else raw_alert["principal"]
+            if actor != "hq_analyst" and actor != raw_alert["principal"]:
+                raise PermissionError("当前飞书群组无权操作其他租户范围的告警卡片")
+
+        self._check_rate_limit(f"card:{actor}")
         req = AlertActionRequest(
             action=act_name,
             note=str(val.get("note") or "飞书交互卡片一键回调操作"),
@@ -132,9 +189,9 @@ class FeishuBotService:
             "deep_research": res.get("deep_research"),
         }
 
-    def handle_event_webhook(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def handle_event_webhook(self, payload: dict[str, Any], *, trusted_ws: bool = False) -> dict[str, Any]:
         """Handle Feishu Event Subscription v2 (`url_verification` handshake + `im.message.receive_v1`)."""
-        self._verify_token(payload)
+        self._verify_token(payload, trusted_ws=trusted_ws)
         if payload.get("type") == "url_verification" or "challenge" in payload:
             return {"challenge": payload["challenge"]}
 
@@ -147,7 +204,10 @@ class FeishuBotService:
         if event_type == "im.message.receive_v1":
             ev = payload.get("event") or {}
             msg = ev.get("message") or {}
-            thread_id = str(msg.get("thread_id") or msg.get("root_id") or msg.get("chat_id") or uid("fs_thr"))
+            chat_id = str(msg.get("chat_id") or "")
+            message_id = str(msg.get("message_id") or "")
+            root_id = str(msg.get("root_id") or "")
+            thread_id = str(msg.get("thread_id") or root_id or chat_id or uid("fs_thr"))
             raw_content = msg.get("content") or "{}"
             try:
                 text = json.loads(raw_content).get("text", "") if isinstance(raw_content, str) else str(raw_content)
@@ -156,14 +216,30 @@ class FeishuBotService:
             clean_q = _MENTION_CLEAN.sub("", text).strip()
             if not clean_q:
                 return {"ok": True, "ignored": "empty_question"}
+
+            # Least-privilege principal resolution: explicit chat_id mapping -> bound thread/alert -> fail-closed
+            bound = self.store.get_feishu_thread(thread_id) or (self.store.get_feishu_thread(root_id) if root_id else None)
+            mapped_principal: str | None = None
+            if chat_id and chat_id in self.chat_principals:
+                mapped_principal = self.chat_principals[chat_id]
+            elif bound:
+                mapped_principal = bound["principal"]
+            elif payload.get("alert_id"):
+                raw_a = self.store.get_alert(str(payload["alert_id"]))
+                if raw_a and not self.chat_principals:
+                    mapped_principal = raw_a["principal"]
+            if not mapped_principal:
+                mapped_principal = self._resolve_chat_principal(chat_id)
+
             reply = self.answer_thread_question(
                 FeishuThreadAskRequest(
                     question=clean_q,
                     thread_id=thread_id,
-                    alert_id=payload.get("alert_id"),
-                )
+                    alert_id=payload.get("alert_id") or (bound["alert_id"] if bound else None),
+                ),
+                caller_principal=mapped_principal,
             )
-            return {"ok": True, "reply": reply}
+            return {"ok": True, "message_id": message_id, "chat_id": chat_id, "reply": reply}
 
         return {"ok": True, "ignored": str(event_type)}
 
@@ -215,7 +291,10 @@ class FeishuBotService:
                 "principal": raw_rep["principal"],
             }
 
-        eff_principal_id = caller_principal or (bound["principal"] if bound else ctx.get("principal") or "hq_analyst")
+        eff_principal_id = caller_principal or (bound["principal"] if bound else ctx.get("principal"))
+        if not eff_principal_id:
+            raise PermissionError("未识别调用者租户身份，拒绝执行默认提权查询")
+        self._check_rate_limit(f"ask:{eff_principal_id}:{thread_id}")
         principal = self.principals.resolve(eff_principal_id)
         session_id = bound["session_id"] if bound else f"{principal.username}::feishu_{thread_id}"
 

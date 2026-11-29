@@ -25,7 +25,7 @@ from chatbi.guardrails.semantics import ASSETS_ROOT, Catalog
 from chatbi.models import HTTPModel, Model
 from chatbi.notifications.base import NotificationHub
 from chatbi.notifications.feishu import FeishuNotifier, build_feishu_briefing_card
-from chatbi.notifications.feishu_bot import FeishuBotService, FeishuThreadAskRequest
+from chatbi.notifications.feishu_bot import FeishuBotService, FeishuThreadAskRequest, RateLimitExceeded
 from chatbi.ontology.model import AlertActionRequest, BusinessEvent, BusinessOntology, load_ontology
 from chatbi.orchestration.router import AdaptiveOrchestrator
 from chatbi.orchestration.skills import SkillRunParams, execute_skill, extract_skill_from_session
@@ -143,6 +143,9 @@ def create_app(
     enable_watchdog_daemon: bool = False,
     watchdog_interval_seconds: int = 300,
     feishu_webhook_url: str | None = None,
+    feishu_verification_token: str | None = None,
+    feishu_chat_principals: dict[str, str] | None = None,
+    feishu_rate_limit_per_min: int = 10,
     require_signed_auth: bool | None = None,
 ) -> FastAPI:
     db_loc = database_path or os.getenv("CHATBI_DATABASE", "var/olist.duckdb")
@@ -197,6 +200,9 @@ def create_app(
         principals=principals,
         retriever=retriever,
         model_factory=llm_factory,
+        verification_token=feishu_verification_token,
+        chat_principals=feishu_chat_principals,
+        rate_limit_per_min=feishu_rate_limit_per_min,
     )
 
     @contextlib.asynccontextmanager
@@ -714,6 +720,8 @@ def create_app(
         payload = await request.json()
         try:
             return feishu_bot.handle_event_webhook(payload)
+        except RateLimitExceeded as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except KeyError as exc:
@@ -726,9 +734,10 @@ def create_app(
     ):
         payload = await request.json()
         try:
-            # When invoked from Workbench sandbox or authenticated proxy, enforce caller's principal
-            actor = None if payload.get("header") else principal.username
-            return feishu_bot.handle_card_action(payload, actor_override=actor)
+            # Always bind card actions on HTTP endpoint to the authenticated principal (prevents header spoofing)
+            return feishu_bot.handle_card_action(payload, actor_override=principal.username)
+        except RateLimitExceeded as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except KeyError as exc:
@@ -743,6 +752,8 @@ def create_app(
     ):
         try:
             return feishu_bot.answer_thread_question(req, caller_principal=principal.username)
+        except RateLimitExceeded as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except PermissionError as exc:

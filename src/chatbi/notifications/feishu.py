@@ -170,7 +170,7 @@ def build_feishu_card(
     return {
         "msg_type": "interactive",
         "card": {
-            "config": {"wide_screen_mode": True, "enable_forward": True},
+            "config": {"wide_screen_mode": True, "enable_forward": False},
             "header": {
                 "template": template,
                 "title": {
@@ -240,7 +240,7 @@ def build_feishu_briefing_card(
     return {
         "msg_type": "interactive",
         "card": {
-            "config": {"wide_screen_mode": True, "enable_forward": True},
+            "config": {"wide_screen_mode": True, "enable_forward": False},
             "header": {
                 "template": "wathet",
                 "title": {"tag": "plain_text", "content": f"📊 {report.get('title', '智能经营洞察报告')}"},

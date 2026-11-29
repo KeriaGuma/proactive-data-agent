@@ -174,14 +174,29 @@ def test_executive_briefing_dual_share_scope_rls_and_cli(tmp_path: Path):
 def test_feishu_bidirectional_callbacks_challenge_and_thread_chatops(tmp_path: Path):
     db_file = tmp_path / "demo_fs.duckdb"
     seed_demo_warehouse(db_file, overwrite=True)
-    app = create_app(database_path=str(db_file), state_db_path=str(tmp_path / "fs_api.sqlite"))
+
+    # 0. Fail-Closed guard: external /events webhook MUST reject (403) when verification token is unset
+    unconfigured_app = create_app(database_path=str(db_file), state_db_path=str(tmp_path / "fs_unconf.sqlite"))
+    with TestClient(unconfigured_app) as uc:
+        r_fail_closed = uc.post("/api/v1/integrations/feishu/events", json={"type": "url_verification", "challenge": "c1"})
+        assert r_fail_closed.status_code == 403
+
+    app = create_app(
+        database_path=str(db_file),
+        state_db_path=str(tmp_path / "fs_api.sqlite"),
+        feishu_verification_token="fs_tok_2026",
+        feishu_chat_principals={"oc_hq_group": "hq_analyst", "oc_sp_group": "sp_manager"},
+        feishu_rate_limit_per_min=4,
+    )
 
     with TestClient(app) as client:
-        # 1. Feishu URL verification challenge handshake
-        r_chal = client.post("/api/v1/integrations/feishu/events", json={"type": "url_verification", "challenge": "chal_xyz_123"})
+        # 1. Feishu URL verification challenge handshake (rejects wrong token, accepts valid token)
+        r_bad_tok = client.post("/api/v1/integrations/feishu/events", json={"type": "url_verification", "challenge": "x", "token": "wrong"})
+        assert r_bad_tok.status_code == 403
+        r_chal = client.post("/api/v1/integrations/feishu/events", json={"type": "url_verification", "challenge": "chal_xyz_123", "token": "fs_tok_2026"})
         assert r_chal.status_code == 200 and r_chal.json() == {"challenge": "chal_xyz_123"}
 
-        # 2. Scan and test Feishu interactive card button callback (`acknowledge` & `deep_research`)
+        # 2. Scan and test Feishu interactive card button callback + anti-forward flag (`enable_forward=False`)
         client.post("/api/v1/proactive/scan", json={"force": False})
         sp_alerts = client.get("/api/v1/proactive/alerts", headers={"X-Tenant-Principal": "sp_manager"}).json()["alerts"]
         sp_alert = sp_alerts[0]
@@ -193,9 +208,22 @@ def test_feishu_bidirectional_callbacks_challenge_and_thread_chatops(tmp_path: P
         )
         assert r_cb.status_code == 200
         assert r_cb.json()["alert"]["status"] == "acknowledged"
-        assert "card" in r_cb.json()
+        assert r_cb.json()["card"]["config"]["enable_forward"] is False
 
-        # 3. Thread-bound follow-up ChatOps: inherits SP tenant RLS & alert period!
+        # 3. Spoofed `header` in card-action cannot bypass authenticated principal to act on HQ alert!
+        hq_alerts = client.get("/api/v1/proactive/alerts", headers={"X-Tenant-Principal": "hq_analyst"}).json()["alerts"]
+        hq_only = next(a for a in hq_alerts if a["principal"] == "hq_analyst")
+        r_spoof_cb = client.post(
+            "/api/v1/integrations/feishu/card-action",
+            headers={"X-Tenant-Principal": "sp_manager"},
+            json={
+                "header": {"token": "fs_tok_2026"},
+                "action": {"value": {"alert_id": hq_only["id"], "action": "acknowledge", "principal": "hq_analyst"}},
+            },
+        )
+        assert r_spoof_cb.status_code == 403
+
+        # 4. Thread-bound follow-up ChatOps: inherits SP tenant RLS & alert period!
         r_thr = client.post(
             "/api/v1/integrations/feishu/thread-ask",
             headers={"X-Tenant-Principal": "sp_manager"},
@@ -207,14 +235,11 @@ def test_feishu_bidirectional_callbacks_challenge_and_thread_chatops(tmp_path: P
         assert r_thr.status_code == 200
         thr_out = r_thr.json()
         assert thr_out["principal"] == "sp_manager"
-        # Because SP RLS is inherited on the thread, querying by state only returns SP!
         states_returned = {row[0] for row in thr_out["rows"]}
         assert states_returned == {"SP"}
         assert thr_out["feishu_reply_card"]["msg_type"] == "interactive"
 
-        # 4. Cross-tenant thread hijack blocked: sp_manager cannot ask inside an HQ-only alert thread
-        hq_alerts = client.get("/api/v1/proactive/alerts", headers={"X-Tenant-Principal": "hq_analyst"}).json()["alerts"]
-        hq_only = next(a for a in hq_alerts if a["principal"] == "hq_analyst")
+        # 5. Cross-tenant thread hijack blocked: sp_manager cannot ask inside an HQ-only alert thread
         r_hijack = client.post(
             "/api/v1/integrations/feishu/thread-ask",
             headers={"X-Tenant-Principal": "sp_manager"},
@@ -222,13 +247,34 @@ def test_feishu_bidirectional_callbacks_challenge_and_thread_chatops(tmp_path: P
         )
         assert r_hijack.status_code == 403
 
-        # 5. Event deduplication on Feishu `im.message.receive_v1` webhook
+        # 6. Least-privilege chat_id whitelist: unmapped Feishu group is rejected (403, never defaults to hq_analyst!)
+        r_unknown_chat = client.post(
+            "/api/v1/integrations/feishu/events",
+            json={
+                "header": {"event_id": "evt_stranger_1", "event_type": "im.message.receive_v1", "token": "fs_tok_2026"},
+                "event": {"message": {"chat_id": "oc_unregistered_group", "content": '{"text":"@DataAgent 全站GMV多少？"}'}},
+            },
+        )
+        assert r_unknown_chat.status_code == 403
+
+        # 7. Event deduplication & sliding-window rate limit (429) on authorized chat
         ev_payload = {
-            "header": {"event_id": "evt_unique_001", "event_type": "im.message.receive_v1"},
+            "header": {"event_id": "evt_unique_001", "event_type": "im.message.receive_v1", "token": "fs_tok_2026"},
             "alert_id": hq_only["id"],
-            "event": {"message": {"thread_id": "omt_real_feishu_1", "content": '{"text":"@_user_1 同期物流准时率是多少？"}'}},
+            "event": {"message": {"chat_id": "oc_hq_group", "thread_id": "omt_real_feishu_1", "content": '{"text":"@_user_1 同期物流准时率是多少？"}'}},
         }
         r_ev1 = client.post("/api/v1/integrations/feishu/events", json=ev_payload)
         r_ev2 = client.post("/api/v1/integrations/feishu/events", json=ev_payload)
         assert r_ev1.status_code == 200 and "reply" in r_ev1.json()
         assert r_ev2.status_code == 200 and r_ev2.json().get("dedup_skipped") is True
+
+        # Exceed rate_limit_per_min=4 on the same thread -> HTTP 429
+        statuses = [
+            client.post(
+                "/api/v1/integrations/feishu/thread-ask",
+                headers={"X-Tenant-Principal": "sp_manager"},
+                json={"alert_id": sp_alert["id"], "question": f"看下订单量 {i}"},
+            ).status_code
+            for i in range(4)
+        ]
+        assert 429 in statuses

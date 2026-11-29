@@ -132,6 +132,7 @@ def main(argv: list[str] | None = None) -> None:
     p_fb = sub.add_parser("feishu-bot", help="Start Feishu bidirectional Digital Employee WebSocket long-connection bot")
     p_fb.add_argument("--database", default="var/olist.duckdb")
     p_fb.add_argument("--state-db", default="var/state.sqlite")
+    p_fb.add_argument("--push-chat-id", default=None, help="Optional Feishu chat_id to push latest open alerts on startup and bind thread IDs")
 
     args = parser.parse_args(argv)
 
@@ -282,22 +283,120 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(1)
         try:
             import lark_oapi as lark  # type: ignore
+            from lark_oapi.api.im.v1 import (  # type: ignore
+                CreateMessageRequest,
+                CreateMessageRequestBody,
+                ReplyMessageRequest,
+                ReplyMessageRequestBody,
+            )
+            from lark_oapi.event.callback.model.p2_card_action_trigger import (  # type: ignore
+                P2CardActionTriggerResponse,
+            )
         except ImportError:
             print("Install optional Feishu SDK first: `.venv/bin/pip install lark-oapi`", file=sys.stderr)
             sys.exit(1)
+        from chatbi.notifications.feishu import build_feishu_card
         from chatbi.notifications.feishu_bot import FeishuBotService
+        from chatbi.ontology.model import AlertRecord
         from chatbi.proactive.sentinel import ProactiveSentinel
 
         store = Store(args.state_db)
         m_fac = (lambda: HTTPModel.from_env()) if os.getenv("CHATBI_API_KEY") else None
         sentinel = ProactiveSentinel(database_path=args.database, store=store, model_factory=m_fac)
         bot = FeishuBotService(database_path=args.database, store=store, sentinel=sentinel, model_factory=m_fac)
+        api_client = lark.Client.builder().app_id(app_id).app_secret(app_secret).build()
+
+        if args.push_chat_id:
+            sentinel.scan_all(trigger="feishu_bot_startup", force=False)
+            chat_principal = bot.chat_principals.get(args.push_chat_id)
+            if not chat_principal:
+                print(
+                    f"[WARNING] chat_id={args.push_chat_id} not in FEISHU_CHAT_PRINCIPALS; skipping startup push to avoid cross-tenant leak.",
+                    file=sys.stderr,
+                )
+            else:
+                for raw_a in store.list_alerts(principal=chat_principal, status="open", limit=3):
+                    card_payload = build_feishu_card(AlertRecord.model_validate(raw_a))
+                    req = (
+                        CreateMessageRequest.builder()
+                        .receive_id_type("chat_id")
+                        .request_body(
+                            CreateMessageRequestBody.builder()
+                            .receive_id(args.push_chat_id)
+                            .msg_type("interactive")
+                            .content(json.dumps(card_payload["card"], ensure_ascii=False))
+                            .build()
+                        )
+                        .build()
+                    )
+                    resp = api_client.im.v1.message.create(req)
+                    if resp.success() and resp.data and resp.data.message_id:
+                        store.bind_feishu_thread(
+                            thread_id=resp.data.message_id,
+                            principal=chat_principal,
+                            session_id=f"{chat_principal}::feishu_{resp.data.message_id}",
+                            context={
+                                "origin": "alert",
+                                "alert_id": raw_a["id"],
+                                "metric": raw_a["metric"],
+                                "before": raw_a["before"],
+                                "after": raw_a["after"],
+                                "title": raw_a["title"],
+                                "summary": raw_a["summary"],
+                                "principal": chat_principal,
+                            },
+                            alert_id=raw_a["id"],
+                        )
+
+        def _reply_card(message_id: str, card_obj: dict) -> None:
+            req = (
+                ReplyMessageRequest.builder()
+                .message_id(message_id)
+                .request_body(
+                    ReplyMessageRequestBody.builder()
+                    .msg_type("interactive")
+                    .content(json.dumps(card_obj, ensure_ascii=False))
+                    .build()
+                )
+                .build()
+            )
+            api_client.im.v1.message.reply(req)
 
         def _on_msg(data) -> None:
             raw = json.loads(lark.JSON.marshal(data))
-            bot.handle_event_webhook(raw)
+            msg_id = str(((raw.get("event") or {}).get("message") or {}).get("message_id") or "")
+            try:
+                res = bot.handle_event_webhook(raw, trusted_ws=True)
+                reply_card = ((res.get("reply") or {}).get("feishu_reply_card") or {}).get("card")
+                if msg_id and reply_card:
+                    _reply_card(msg_id, reply_card)
+            except PermissionError as exc:
+                if msg_id:
+                    _reply_card(
+                        msg_id,
+                        {
+                            "config": {"wide_screen_mode": True, "enable_forward": False},
+                            "header": {"template": "red", "title": {"tag": "plain_text", "content": "🛡️ 权限或频控拦截"}},
+                            "elements": [{"tag": "markdown", "content": str(exc)}],
+                        },
+                    )
 
-        handler = lark.EventDispatcherHandler.builder("", "").register_p2_im_message_receive_v1(_on_msg).build()
+        def _on_card_action(data):
+            raw = json.loads(lark.JSON.marshal(data))
+            ev = raw.get("event") or raw
+            try:
+                res = bot.handle_card_action(ev, trusted_ws=True)
+                return P2CardActionTriggerResponse({"toast": res["toast"], "card": {"type": "raw", "data": res["card"]}})
+            except Exception as exc:
+                return P2CardActionTriggerResponse({"toast": {"type": "error", "content": str(exc)[:120]}})
+
+        handler = (
+            lark.EventDispatcherHandler.builder("", "")
+            .register_p2_im_message_receive_v1(_on_msg)
+            .register_p2_card_action_trigger(_on_card_action)
+            .build()
+        )
+        print("ChatBI Feishu Bidirectional Bot started (WebSocket long-connection mode). Press Ctrl+C to stop.")
         cli = lark.ws.Client(app_id, app_secret, event_handler=handler, log_level=lark.LogLevel.INFO)
         cli.start()
 
