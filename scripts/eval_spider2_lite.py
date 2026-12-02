@@ -255,14 +255,36 @@ def _run_hierarchical_ablation(
         ("L1_domain_route_top10", base_ret, dict(use_domain_routing=True, top_domains=2, use_reranker=False, use_fk_closure=False, coarse_k=25, top_k=10)),
         ("L1_L2_rerank_top10", base_ret, dict(use_domain_routing=True, top_domains=2, use_reranker=True, use_fk_closure=False, coarse_k=25, top_k=10)),
         ("L1_L2_L3_rsi_fk_top10", enr_ret, dict(use_domain_routing=True, top_domains=2, use_reranker=True, use_fk_closure=True, coarse_k=25, top_k=10, max_fk_bridges=4)),
-        ("L1_L2_L3_rsi_fk_top12", enr_ret, dict(use_domain_routing=True, top_domains=2, use_reranker=True, use_fk_closure=True, coarse_k=30, top_k=12, max_fk_bridges=4)),
+        ("L1_L2_L3_dom3_top15", enr_ret, dict(use_domain_routing=True, top_domains=3, use_reranker=True, use_fk_closure=True, coarse_k=35, top_k=15, max_fk_bridges=4)),
+        ("L1_L2_L3_dom3_top20", enr_ret, dict(use_domain_routing=True, top_domains=3, use_reranker=True, use_fk_closure=True, coarse_k=40, top_k=20, max_fk_bridges=4)),
+        (
+            "L1_L2_L3_prod_dynamic_pruned",
+            enr_ret,
+            dict(
+                use_domain_routing=True,
+                top_domains=3,
+                use_reranker=True,
+                use_fk_closure=True,
+                coarse_k=35,
+                top_k=15,
+                max_fk_bridges=4,
+                dynamic_cutoff=True,
+                min_k=5,
+                max_k=15,
+                score_ratio_threshold=0.25,
+                prune_wide_tables=True,
+                wide_col_threshold=30,
+                keep_top_cols=20,
+            ),
+        ),
     ]
 
     def _eval_query_mode(include_db_hint: bool) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for name, ret, kw in arms:
-            th = tt = fs = dom_hit = 0
+            th = tt = fs = dom_hit = pruned_wide_cnt = 0
             toks: list[int] = []
+            tbl_counts: list[int] = []
             misses: list[dict[str, Any]] = []
             for t in eval_tasks:
                 q = f"{t['db']} {t['question']}" if include_db_hint else t["question"]
@@ -271,6 +293,7 @@ def _run_hierarchical_ablation(
                     continue
                 res = ret.retrieve(q, **kw)
                 picked = set(res.selected_tables)
+                tbl_counts.append(len(picked))
                 if t["db"].lower() in res.routed_domains:
                     dom_hit += 1
                 th += len(gold & picked)
@@ -279,7 +302,13 @@ def _run_hierarchical_ablation(
                     fs += 1
                 else:
                     misses.append({"id": t["instance_id"], "db": t["db"], "missing": sorted(gold - picked), "routed": res.routed_domains})
-                chars = sum(len(raw_entities[x]["ddl"]) for x in picked if x in raw_entities)
+                chars = 0
+                for x in picked:
+                    if x in res.pruned_tables and res.pruned_tables[x].get("pruned"):
+                        pruned_wide_cnt += 1
+                        chars += len(res.pruned_tables[x]["pruned_ddl"])
+                    elif x in raw_entities:
+                        chars += len(raw_entities[x]["ddl"])
                 toks.append(max(1, int(chars / 3.2)))
             n = len(toks)
             avg_tok = round(sum(toks) / max(1, n), 1)
@@ -291,6 +320,8 @@ def _run_hierarchical_ablation(
                 "full_set_hits": fs,
                 "total_tasks": n,
                 "domain_route_hit_rate": round(dom_hit / max(1, n), 4),
+                "avg_selected_tables": round(sum(tbl_counts) / max(1, n), 2),
+                "pruned_wide_table_hits": pruned_wide_cnt,
                 "avg_context_tokens": avg_tok,
                 "token_reduction_pct": round((1.0 - avg_tok / full_tokens) * 100.0, 1),
                 "misses": misses,

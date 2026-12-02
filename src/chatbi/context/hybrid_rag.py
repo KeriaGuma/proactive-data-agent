@@ -524,6 +524,98 @@ def enrich_schema_graph_with_rsi(
     return {"entities": entities}
 
 
+def prune_wide_table_columns(
+    query: str,
+    table_meta: dict[str, Any],
+    *,
+    wide_threshold: int = 30,
+    keep_top_cols: int = 20,
+    restricted_columns: set[str] | list[str] | None = None,
+) -> dict[str, Any]:
+    """Column-level pruning for wide enterprise tables (e.g., 30-500+ columns).
+
+    Always removes PII restricted_columns; when remaining column count > wide_threshold,
+    retains structural PK/FK anchors plus the highest query-relevant columns up to keep_top_cols,
+    emitting a compact pruned DDL with an explicit `inspect_schema(table=...)` fallback hint.
+    """
+    tname = str(table_meta.get("table", ""))
+    orig_cols = [str(c) for c in (table_meta.get("columns") or []) if str(c)]
+    restricted = {str(c).lower() for c in (restricted_columns or ())}
+    allowed_cols = [c for c in orig_cols if c.lower() not in restricted]
+    removed_pii = [c for c in orig_cols if c.lower() in restricted]
+
+    if len(allowed_cols) <= wide_threshold:
+        ddl_out = str(table_meta.get("ddl") or "")
+        if removed_pii and ddl_out:
+            ddl_out = f"CREATE TABLE {tname} ({', '.join(allowed_cols)}) -- [RBAC: {len(removed_pii)} restricted columns omitted]"
+        return {
+            "table": tname,
+            "pruned": False,
+            "original_col_count": len(orig_cols),
+            "kept_columns": allowed_cols,
+            "omitted_col_count": 0,
+            "removed_pii_count": len(removed_pii),
+            "pruned_ddl": ddl_out,
+        }
+
+    # 1. Structural anchors: declared PKs, FK columns, and primary id/date keys (capped so query cols always get budget)
+    pk_set = {str(c).lower() for c in (table_meta.get("primary_key") or [])}
+    fk_set = {str(fk.get("column", "")).lower() for fk in (table_meta.get("foreign_keys") or []) if fk.get("column")}
+    anchors: list[str] = []
+    anchor_cap = max(4, keep_top_cols // 2)
+    for col in allowed_cols:
+        low = col.lower()
+        if low in pk_set or low in fk_set:
+            anchors.append(col)
+    for col in allowed_cols:
+        if len(anchors) >= anchor_cap:
+            break
+        low = col.lower()
+        if col not in anchors and (low == "id" or low.endswith("_id") or "date" in low or "time" in low or low in {"year", "month"}):
+            anchors.append(col)
+    anchors = anchors[:anchor_cap]
+    anchor_set = set(anchors)
+
+    # 2. Query-relevant columns via BM25 over identifier-split column names
+    remaining = [c for c in allowed_cols if c not in anchor_set]
+    rem_docs = [re.sub(r"[_\-]+", " ", c) for c in remaining]
+    bm25 = BM25Index(remaining, rem_docs)
+    q_clean = re.sub(r"[_\-]+", " ", query)
+    q_tokens = set(re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]+", q_clean.lower()))
+    ranked_rem = bm25.search(q_clean, top_k=len(remaining))
+    score_map = dict(ranked_rem)
+    # Add substring token boost for camelCase/compound identifiers
+    scored_rem: list[tuple[str, float]] = []
+    for c in remaining:
+        sc = float(score_map.get(c, 0.0))
+        low_c = c.lower()
+        sub_hits = sum(1 for tok in q_tokens if len(tok) >= 3 and tok in low_c)
+        scored_rem.append((c, sc + 0.5 * sub_hits))
+    scored_rem.sort(key=lambda x: (-x[1], remaining.index(x[0])))
+
+    slots_left = max(1, keep_top_cols - len(anchors))
+    picked_rem = [c for c, _ in scored_rem[:slots_left]]
+    kept_set = set(anchors) | set(picked_rem)
+    # Preserve original table column ordering for readability
+    kept_ordered = [c for c in allowed_cols if c in kept_set]
+    omitted = len(allowed_cols) - len(kept_ordered)
+
+    pruned_ddl = (
+        f"CREATE TABLE {tname} ({', '.join(kept_ordered)})\n"
+        f"-- [Column Pruning: showing {len(kept_ordered)}/{len(allowed_cols)} authorized columns; "
+        f"call inspect_schema(table={tname!r}) to inspect remaining {omitted} columns]"
+    )
+    return {
+        "table": tname,
+        "pruned": True,
+        "original_col_count": len(orig_cols),
+        "kept_columns": kept_ordered,
+        "omitted_col_count": omitted,
+        "removed_pii_count": len(removed_pii),
+        "pruned_ddl": pruned_ddl,
+    }
+
+
 @dataclass
 class HierarchicalRetrievalResult:
     selected_tables: list[str]
@@ -532,13 +624,19 @@ class HierarchicalRetrievalResult:
     reranked_tables: list[str]
     fk_bridges_added: list[str]
     reranker_id: str
+    rerank_scores: dict[str, float] = field(default_factory=dict)
+    rbac_filtered_domains: int = 0
+    rbac_filtered_tables: int = 0
+    cutoff_applied: bool = False
+    pruned_tables: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 class HierarchicalTableRetriever:
-    """Production 3-layer enterprise table retriever:
+    """Production 4-layer enterprise table retriever:
+    Layer 0: RBAC Pre-Filtering (authorizes domains, tables, and FK subgraph BEFORE retrieval — zero side-channel leak).
     Layer 1: Hierarchical Domain/DB Router (eliminates cross-domain same-name table collisions).
-    Layer 2: Wide Coarse Hybrid Recall (BM25 + Dense Vector RRF, Top-25~30) -> Cross-Encoder Rerank.
-    Layer 3: Verified Implicit FK Graph Closure (adds bounded shortest-path join bridges).
+    Layer 2: Wide Coarse Hybrid Recall (BM25 + Dense Vector RRF) -> Cross-Encoder Rerank + Dynamic Score Cutoff (min_k..max_k).
+    Layer 3: Authorized Implicit FK Graph Closure + Wide-Table Column Pruning (with Layer-4 `inspect_schema` pull fallback).
     """
 
     def __init__(
@@ -585,14 +683,24 @@ class HierarchicalTableRetriever:
             domain_docs.append(f"database {db_disp} tables {' '.join(tbl_names)} columns {' '.join(key_cols[:80])}")
         self.domain_bm25 = BM25Index(self.domain_ids, domain_docs)
         self.domain_vecs = self.embedder.embed(domain_docs) if domain_docs else []
+        self.domain_vec_map = dict(zip(self.domain_ids, self.domain_vecs))
 
-    def route_domains(self, query: str, q_vec: list[float] | None = None, *, top_domains: int = 2) -> list[str]:
-        if len(self.domain_ids) <= top_domains:
-            return list(self.domain_ids)
+    def route_domains(
+        self,
+        query: str,
+        q_vec: list[float] | None = None,
+        *,
+        top_domains: int = 2,
+        authorized_domains: list[str] | None = None,
+    ) -> list[str]:
+        pool = list(authorized_domains) if authorized_domains is not None else list(self.domain_ids)
+        if len(pool) <= top_domains:
+            return pool
+        pool_set = set(pool)
         qv = q_vec if q_vec is not None else self.embedder.embed([query])[0]
-        lex = self.domain_bm25.search(query, top_k=max(top_domains * 3, 6))
+        lex = [(d, sc) for d, sc in self.domain_bm25.search(query, top_k=max(len(self.domain_ids), 10)) if d in pool_set][: max(top_domains * 3, 6)]
         dense = sorted(
-            [(did, cosine_similarity(qv, dv)) for did, dv in zip(self.domain_ids, self.domain_vecs)],
+            [(did, cosine_similarity(qv, self.domain_vec_map[did])) for did in pool],
             key=lambda x: (-x[1], x[0]),
         )[: max(top_domains * 3, 6)]
         fused = reciprocal_rank_fusion([lex, dense], top_k=top_domains)
@@ -602,54 +710,142 @@ class HierarchicalTableRetriever:
         self,
         query: str,
         *,
-        top_domains: int = 2,
-        coarse_k: int = 25,
-        top_k: int = 10,
+        top_domains: int = 3,
+        coarse_k: int = 35,
+        top_k: int = 15,
         use_domain_routing: bool = True,
         use_reranker: bool = True,
         use_fk_closure: bool = True,
         max_fk_bridges: int = 4,
+        # Production Guardrail 1: RBAC Pre-Filtering (BEFORE L1/L2/L3)
+        allowed_domains: set[str] | list[str] | None = None,
+        allowed_tables: set[str] | list[str] | None = None,
+        restricted_columns: dict[str, list[str]] | None = None,
+        # Production Guardrail 2: Dynamic Score Cutoff (min_k..max_k)
+        dynamic_cutoff: bool = False,
+        min_k: int = 5,
+        max_k: int | None = None,
+        score_ratio_threshold: float = 0.25,
+        # Production Guardrail 3: Wide-Table Column Pruning
+        prune_wide_tables: bool = False,
+        wide_col_threshold: int = 30,
+        keep_top_cols: int = 20,
     ) -> HierarchicalRetrievalResult:
         qv = self.embedder.embed([query])[0]
+        effective_max_k = max_k if max_k is not None else top_k
 
-        # Layer 1: Hierarchical Domain/DB Routing
-        if use_domain_routing and len(self.domain_ids) > top_domains:
-            routed_domains = self.route_domains(query, q_vec=qv, top_domains=top_domains)
-            candidate_pool: list[str] = []
-            for dom in routed_domains:
-                candidate_pool.extend(self.domain_to_tables.get(dom, []))
+        # Layer 0: Strict RBAC Pre-Filtering BEFORE L1 domain routing (prevents slot waste & metadata side-channels)
+        allowed_dom_set = {str(d).lower() for d in allowed_domains} if allowed_domains is not None else None
+        allowed_tbl_set = {str(t).lower() for t in allowed_tables} if allowed_tables is not None else None
+
+        authorized_table_set: set[str] = set()
+        for tid, meta in self.entities.items():
+            dom = str(meta.get("db") or meta.get("domain") or "default").lower()
+            bare_tbl = str(meta.get("table", tid)).lower()
+            if allowed_dom_set is not None and dom not in allowed_dom_set:
+                continue
+            if allowed_tbl_set is not None and (tid.lower() not in allowed_tbl_set and bare_tbl not in allowed_tbl_set):
+                continue
+            authorized_table_set.add(tid)
+
+        authorized_domains = [
+            dom for dom in self.domain_ids
+            if (allowed_dom_set is None or dom in allowed_dom_set)
+            and any(t in authorized_table_set for t in self.domain_to_tables.get(dom, []))
+        ]
+        rbac_filtered_domains = len(self.domain_ids) - len(authorized_domains)
+        rbac_filtered_tables = len(self.table_ids) - len(authorized_table_set)
+
+        if not authorized_table_set:
+            return HierarchicalRetrievalResult(
+                selected_tables=[],
+                routed_domains=[],
+                coarse_candidates=[],
+                reranked_tables=[],
+                fk_bridges_added=[],
+                reranker_id=self.reranker.reranker_id if use_reranker else "disabled",
+                rbac_filtered_domains=rbac_filtered_domains,
+                rbac_filtered_tables=rbac_filtered_tables,
+            )
+
+        # Layer 1: Hierarchical Domain/DB Routing (strictly within authorized_domains)
+        if use_domain_routing and len(authorized_domains) > top_domains:
+            routed_domains = self.route_domains(query, q_vec=qv, top_domains=top_domains, authorized_domains=authorized_domains)
+            candidate_pool = [
+                tid
+                for dom in routed_domains
+                for tid in self.domain_to_tables.get(dom, [])
+                if tid in authorized_table_set
+            ]
         else:
-            routed_domains = list(self.domain_ids)
-            candidate_pool = list(self.table_ids)
+            routed_domains = list(authorized_domains)
+            candidate_pool = [tid for tid in self.table_ids if tid in authorized_table_set]
 
-        if not candidate_pool:
-            candidate_pool = list(self.table_ids)
-
-        # Layer 2a: Wide Coarse Hybrid Recall (BM25 + Dense Vector RRF) within candidate pool
+        # Layer 2a: Wide Coarse Hybrid Recall (BM25 + Dense Vector RRF) within authorized candidate pool
         pool_set = set(candidate_pool)
         lex_all = [(tid, sc) for tid, sc in self.table_bm25.search(query, top_k=max(coarse_k * 3, 60)) if tid in pool_set][: coarse_k * 2]
         dense_all = sorted(
             [(tid, cosine_similarity(qv, self.table_vec_map[tid])) for tid in candidate_pool],
             key=lambda x: (-x[1], x[0]),
         )[: coarse_k * 2]
-        coarse_fused = [tid for tid, _ in reciprocal_rank_fusion([lex_all, dense_all], top_k=min(coarse_k, len(candidate_pool)))]
+        coarse_ranked = reciprocal_rank_fusion([lex_all, dense_all], top_k=min(coarse_k, len(candidate_pool)))
+        coarse_fused = [tid for tid, _ in coarse_ranked]
 
-        # Layer 2b: Cross-Encoder Neural Rerank (e.g., Bailian gte-rerank-v2)
-        if use_reranker and len(coarse_fused) > top_k and self.reranker.reranker_id != "noop":
+        # Layer 2b: Cross-Encoder Neural Rerank + Optional Dynamic Score Cutoff (min_k..max_k)
+        scored_tables: list[tuple[str, float]]
+        if use_reranker and len(coarse_fused) > 1 and self.reranker.reranker_id != "noop":
             cand_docs = [self.table_docs[tid] for tid in coarse_fused]
-            reranked_idx = self.reranker.rerank(query, cand_docs, top_n=top_k)
-            reranked_tables = [coarse_fused[i] for i, _ in reranked_idx]
+            reranked_idx = self.reranker.rerank(query, cand_docs, top_n=min(effective_max_k, len(coarse_fused)))
+            scored_tables = [(coarse_fused[i], float(sc)) for i, sc in reranked_idx]
         else:
-            reranked_tables = coarse_fused[:top_k]
+            scored_tables = [(tid, float(sc)) for tid, sc in coarse_ranked[:effective_max_k]]
 
-        # Layer 3: Verified Implicit FK Graph Closure (bounded shortest-path bridge tables)
+        rerank_scores = {tid: round(sc, 5) for tid, sc in scored_tables}
+        cutoff_applied = False
+        if dynamic_cutoff and len(scored_tables) > min_k:
+            top1 = scored_tables[0][1]
+            floor_sc = top1 * score_ratio_threshold if top1 > 0 else 0.0
+            kept: list[str] = []
+            for rank, (tid, sc) in enumerate(scored_tables):
+                if rank < min_k or (rank < effective_max_k and sc >= floor_sc):
+                    kept.append(tid)
+                else:
+                    cutoff_applied = True
+            reranked_tables = kept
+        else:
+            reranked_tables = [tid for tid, _ in scored_tables[:effective_max_k]]
+
+        # Layer 3: Authorized Implicit FK Graph Closure (NEVER bridges through unauthorized tables!)
         if use_fk_closure:
-            closed = expand_fk_closure(reranked_tables, self.schema_graph)
-            bridges = [t for t in closed if t not in reranked_tables][:max_fk_bridges]
+            auth_graph = (
+                {"entities": {t: self.entities[t] for t in authorized_table_set}}
+                if rbac_filtered_tables > 0
+                else self.schema_graph
+            )
+            closed = expand_fk_closure(reranked_tables, auth_graph)
+            bridges = [t for t in closed if t not in reranked_tables and t in authorized_table_set][:max_fk_bridges]
             selected = list(reranked_tables) + bridges
         else:
             bridges = []
             selected = list(reranked_tables)
+
+        # Layer 3b: Wide-Table Column Pruning (for wide DWS tables > wide_col_threshold columns)
+        pruned_tables: dict[str, dict[str, Any]] = {}
+        if prune_wide_tables:
+            restr_lower = {k.lower(): v for k, v in (restricted_columns or {}).items()}
+            for tid in selected:
+                meta = self.entities.get(tid)
+                if not meta:
+                    continue
+                bare = str(meta.get("table", tid)).lower()
+                rc = restr_lower.get(tid.lower()) or restr_lower.get(bare)
+                pruned_tables[tid] = prune_wide_table_columns(
+                    query,
+                    meta,
+                    wide_threshold=wide_col_threshold,
+                    keep_top_cols=keep_top_cols,
+                    restricted_columns=rc,
+                )
 
         return HierarchicalRetrievalResult(
             selected_tables=selected,
@@ -658,4 +854,9 @@ class HierarchicalTableRetriever:
             reranked_tables=reranked_tables,
             fk_bridges_added=bridges,
             reranker_id=self.reranker.reranker_id if use_reranker else "disabled",
+            rerank_scores=rerank_scores,
+            rbac_filtered_domains=rbac_filtered_domains,
+            rbac_filtered_tables=rbac_filtered_tables,
+            cutoff_applied=cutoff_applied,
+            pruned_tables=pruned_tables,
         )
