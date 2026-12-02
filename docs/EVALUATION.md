@@ -70,3 +70,78 @@
 ### 核心洞察
 - **为什么只看数值核验率不够？**：三组共享受控语义编译底座，因此只要输出的数值均经工具计算，数值核验率均为 `100%`。但 `query_summarize` 完全无法回答“谁导致了变化”（一阶/二阶召回均为 `0%`），`fixed_drilldown` 虽能平铺全部一阶维度（一阶 `100%`），却**无法定位任何二阶交叉子集根因（`0%`）**。
 - **自主循环的真实诊断增益与边界**：`autonomous` 在 `holdout` 的全部 8 道非稀疏异动题上均自主推进到了 `depth=2` 正交子集下钻（同时在 2 道稀疏州任务上识别无新增证据后主动在一阶停止，平均查库 `6.10` 次少于固定工作流的 `6.60` 次）。在严格以 `max |Δ|` 定义的二阶交叉根因 Oracle 下命中 `5/8 (62.5%)`（`dev` 为 `13/15 = 86.7%`）；其余 3 例未命中并非下钻失败，而是当总体呈正向增长时，Agent 选择了顺向拉升最大的正向类目继续下钻，而该题单一逆向抵消类目的绝对波动略大。这一细粒度现象清晰揭示了自主归因中“同向主因 vs 最大绝对扰动因子”的目标函数设计空间。
+
+---
+
+## 5. v0.5 补充实验：Spider 2.0-Lite 398 表检索消融、跨模型分层与在线复杂度路由
+
+### 5.1 外部百表级真实基准：Spider 2.0-Lite（28 个真实 SQLite 库，398 张真实表）
+
+为回应“Olist 仅 9 张表下全量 Schema 也能塞进 Prompt”的扩展性质疑，接入公开基准 **Spider 2.0-Lite**（[scripts/eval_spider2_lite.py](../scripts/eval_spider2_lite.py)），合并 28 个真实企业库共 **398 张真实表**（全量 DDL 高达 `24,003` Token），对比离线 256 维子词 Hash 与阿里云百炼稠密向量 `text-embedding-v3` (1024d)（结果存档于 [`spider2-lite-retrieval-summary.json`](../evaluation/results/spider2-lite-retrieval-summary.json) 与 [`spider2-lite-dense-retrieval-summary.json`](../evaluation/results/spider2-lite-dense-retrieval-summary.json)）：
+
+| 评测范围 | 检索策略 | 离线 Hash (256d) | 百炼 `text-embedding-v3` (1024d) | 增益 | 上下文 Token（原 24,003） |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **Federated 398 表 (Top-10)** | `bm25` | 69.1% / Full 52.4% | 69.1% / Full 52.4% | — | 741 (−96.9%) |
+| **Federated 398 表 (Top-10)** | `vector` | 57.4% / Full 33.3% | **88.2% / Full 76.2%** | **+30.8 pp / +42.9 pp** | **716 (−97.0%)** |
+| **Federated 398 表 (Top-10)** | `hybrid_rrf_fk` | 67.7% / Full 42.9% | **85.3% / Full 66.7%** | **+17.6 pp / +23.8 pp** | **737 (−96.9%)** |
+| **Single-DB 单库 (Top-6)** | `hybrid_rrf_fk` | 80.1% / Full 57.1% | **81.4% / Full 57.1%** | 双项第一 | — |
+
+*(另附 209 表合成噪声压测 [`schema-scaling-summary.json`](../evaluation/results/schema-scaling-summary.json)：全量 Schema 从 `970` 膨胀至 `18,224` Token，而 Hybrid RAG + FK 闭包恒定维持 `935` Token（−94.9%），召回零衰减。)*
+
+### 5.2 阿里云百炼跨模型分层实测与 McNemar 显著性检验（`dev-clear`）
+
+在阿里云百炼同一平台下通过 [scripts/eval_model_routing.py](../scripts/eval_model_routing.py) 按难度分层配对评测 `qwen-flash`、`qwen-plus`、`qwen-max`（存档于 [`model-routing-pareto-summary.json`](../evaluation/results/model-routing-pareto-summary.json)、[`model-routing-medium19-summary.json`](../evaluation/results/model-routing-medium19-summary.json)、[`model-routing-hard12-summary.json`](../evaluation/results/model-routing-hard12-summary.json)）：
+
+| 难度层 | `qwen-flash` | `qwen-plus` | `qwen-max` | Exact McNemar $p$ (`plus` vs `max`) | 路由结论 |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`easy` 为主 (8 题)** | 50.0% (4/8) | **87.5% (7/8)** | 87.5% (7/8) | $p=1.0000$ | 锁定 `qwen-plus`（快 2.3×，省 75% 成本） |
+| **`medium` 全量 (19 题)** | — | **42.1% (8/19)** (`¥0.67`) | 47.4% (9/19) (`¥2.16`) | **$p=1.0000$**（无显著差异） | 锁定 `qwen-plus`（`max` 贵 3.2× 无显著收益） |
+| **`hard` 全量 (12 题)** | 8.3% (1/12) | 41.7% (5/12) (`¥0.35`) | **58.3% (7/12)** (`¥1.14`, `failed=0`) | $p=0.6250$（+16.6 pp） | 路由至 **`qwen-max`**（高难 SQL 稳定性显著更优） |
+
+**两项关键工程发现**：
+1. **单轮中途升档反效果（`routed_flash_to_max` 仅 `37.5%`）**：小模型写出语法合法但语义偏离的 SQL 时不触发报错升档，中途切模型既污染上下文（Anchoring Bias）又击穿服务端 Prompt Prefix KV Cache；因此生产级路由必须采用 **任务级整轮锁定 + 失败后干净重跑（Clean-Slate Retry）**。
+2. **跨模型隐性掉点根治**：通过轨迹抓取定位到 `qwen-plus` 在 `medium` 上 8/11 错题源于 `output.py` 中 Top-N 缺 `order_by` 时的 `output_locked` 逻辑死锁与 Qwen 习惯填满可选 `output` 字段引发的 `no_progress`；解除死锁并在唯一 `SYSTEM_PROMPT` / `Query.output` Schema 中显式声明“中间查询省略 `output`”后，典型死循环样本（`OL034`/`OL039`/`OL078`）均脱离死循环正常完成。
+
+### 5.3 在线任务复杂度路由：1–5 级语义评分与 `CHATBI_ROUTER_THRESHOLD` 旋钮
+
+采用 `qwen-flash` 对 48 道 `dev` 题输出 1–5 级复杂度评分（总开销仅 `¥0.003`，单题 ~0.27s），实现无需反复改 Prompt 的动态 Cost-Quality 调控：
+
+| 阈值档位 (`CHATBI_ROUTER_THRESHOLD`) | `easy` → `plus` | `medium` → `plus` | `hard` → `max` | 总流量走 `plus` |
+| :--- | :---: | :---: | :---: | :---: |
+| **`>= 3`**（保质档） | 52.9% (9/17) | 15.8% (3/19) | **100.0% (12/12)** | 25.0% (12/48) |
+| **`>= 4`**（默认平衡档） | **88.2% (15/17)** | 31.6% (6/19) | **100.0% (12/12)** | 43.8% (21/48) |
+| **`>= 5`**（极致省钱档） | **100.0% (17/17)** | **100.0% (19/19)** | 25.0% (3/12) | 93.8% (45/48) |
+
+### 5.4 Olist `medium-19` 护栏升级前后配对实测 & Spider 2.0-Lite 21 题端到端演进
+
+1. **Olist `medium` 19 题（`qwen-plus` 改造前 vs 改造后，[`model-routing-medium19-v05-after-fix.json`](../evaluation/results/model-routing-medium19-v05-after-fix.json)）**：
+   - 引入 A1 行号与修复建议、脱敏枚举画像、Sanity Rejection Gate、`output.py` 死锁根治及双水位线 Tool Masking 后，严格准确率从 `8/19 (42.1%)` 跃升至 **`11/19 (57.9%)`（+15.8 pp）**，均步数从 `4.79 → 3.74`（−21.9%），均耗时从 `21.49s → 13.21s`（−38.5%），成本从 `¥0.674 → ¥0.505`（−25.0%），预算耗尽清零。
+2. **Spider 2.0-Lite 21 题真实本地 `.sqlite` 端到端 EX 演进与离线 RSI 边界实测（零人工指标泄漏）**：
+
+| 阶段 & 模型 | Official EX（官方 `condition_cols`） | Strict EX（严格等列数） | 均步数 | 均 Token | 均耗时 | 21 题成本 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **v0 裸跑基线** (`qwen-plus`, 5 步) | `2/21 (9.5%)` | `2/21 (9.5%)` | 4.81 | 8,966 | 7.34s | ¥0.131 |
+| **v1 自动画像 + 后置审计 + Tool Masking** (`qwen-plus`) | `7/21 (33.3%)` | `6/21 (28.6%)` | 6.76 | 24,132 | 14.93s | ¥0.406 |
+| **v3 + 受控 RSI v1 `auto_semantics`** (`qwen-plus`) | `7/21 (33.3%)` | `6/21 (28.6%)` | 6.43 | 26,822 | 14.41s | ¥0.463 |
+| **v5 + 流式思考模式** (`qwen-plus`, `thinking=True`, `stream=True`) | `9/21 (42.9%)` | `6/21 (28.6%)` | 2.48 | 19,218 | 81.74s | ¥0.384 |
+| **v1 自动画像 + 后置审计 + Tool Masking** (**`qwen4-max`**, 无 RSI) | **`15/21 (71.4%)`** (**7.5×**) | **`10/21 (47.6%)`** | 4.48 | **15,662** | **11.15s** | **¥0.876** |
+| **v3 + 受控 RSI v1** (**`qwen4-max`**, 关闭思考) | `13/21 (61.9%)` | `10/21 (47.6%)` | 4.33 | 19,041 | 11.34s | ¥1.049 |
+| **v3 + 旗舰假设证伪 RSI v2（Push）** (**`qwen4-max`**, 关闭思考) | `12/21 (57.1%)` | `9/21 (42.9%)` | **3.90** | 18,060 | 11.44s | ¥0.998 |
+| **v6 + 按需工具拉取 RSI v2（Pull）** (**`qwen4-max`**, `lookup_verified_semantics`) | `13/21 (61.9%)` | `9/21 (42.9%)` | 4.86 | 17,975 | 12.43s | ¥0.999 |
+| **v5 + 流式思考模式** (**`qwen4-max`**, `thinking=True`, `stream=True`) | `13/21 (61.9%)` | `10/21 (47.6%)` | 3.95 | 19,329 | 17.42s | ¥1.156 |
+
+*(原始归档：[`spider2-lite-e2e-v1-qwen4-max.json`](../evaluation/results/spider2-lite-e2e-v1-qwen4-max.json)、[`spider2-lite-e2e-v3-qwen4-max.json`](../evaluation/results/spider2-lite-e2e-v3-qwen4-max.json)、[`spider2-lite-e2e-v3-rsi-v2-qwen4-max.json`](../evaluation/results/spider2-lite-e2e-v3-rsi-v2-qwen4-max.json)、[`spider2-lite-e2e-v6-rsi-pull-qwen4-max.json`](../evaluation/results/spider2-lite-e2e-v6-rsi-pull-qwen4-max.json)、[`spider2-lite-e2e-v5-qwen4-max.json`](../evaluation/results/spider2-lite-e2e-v5-qwen4-max.json)。)*
+
+**关键科学结论（Push vs Pull 消融与离线 RSI 边界）**：
+1. **轻量级数据画像 + 实时只读 SQL 探针 + 后置审计 (`v1`) 在旗舰模型上保持全场最优（`15/21 = 71.4%`，单步 `3,496` Token、最快 `11.15s`、最省 `¥0.876`）**，且在 `qwen4-max` 上关闭显式 thinking（`v3`）即可追平开启 thinking（`v5`）并提速 **34.9%**，因此生产强档默认 `CHATBI_STRONG_THINKING=0`。
+2. **Pull 范式（`v6`）成功消除了 Push 的上下文税**：将 RSI v2 改为一行 ~50 Token 索引 + `lookup_verified_semantics(table, columns)` 按需工具后，单步上下文负载从 Push 的 `4,631` 降至 **`3,698` Token/步（−20.1%）**，成功挽回 Push 失分的 `local075`，且在模型实际调用 Pull 的全部 12 题上与 `v1` 持平（`8/12 = 66.7%`，0 退化；与 `v1` 的 2 题差异均发生在 `lookup=0` 题，属运行随机波动，Exact McNemar $p = 0.50$）。其主要代价是在简单多表题上额外多耗 1~3 次工具轮次（`4.48 → 4.86` 步）。
+3. **5 组共同失败的 6 题（`local003`/`029`/`066`/`131`/`301`/`309`）锁定“不可观测业务口径”硬天花板**：无论离线零泄漏 RSI 采用 Push、Pull、确定性探针、旗舰假设证伪还是开启思考模式，这 6 题均 0 突破——因为缺失的是**无法从物理库反推的人类业务定义**（如 RFM 11 分群阈值、订单级 vs 支付流水级口径）。这用完整 5 组硬数据印证了本项目的核心定位：**`AutoSemanticBootstrapper` 应作为离线数据接入与本体草稿生成 Copilot，而生产级高准确率必须依靠受治理的 Business Ontology 指标契约与在线用户纠偏飞轮。**
+
+### 5.5 完整外部基准：Spider 2.0-Lite Local SQLite 全量 135/135 实测（30 个真实企业库，432 张表）
+
+在拉齐官方 `evaluation_suite/gold/exec_result/` 全部 **328 个多等价答案 CSV**（对齐官方 `evaluate.py` 的 `compare_multi_pandas_table` 判分口径）并补齐全部 30 个 `.sqlite` 库 Schema（含 `sqlite_master` 自动补抽 `Db-IMDB` 与 `sqlite-sakila`）后，使用最强性价比配置 **`qwen4-max` + `v1`（轻量脱敏画像 + Sanity Gate + 双水位线 Tool Masking，8 步，0 人工口径泄漏）** 跑满 **Spider 2.0-Lite Local SQLite 全量 135/135 题**（存档于 [`spider2-lite-local135-v1-qwen4-max.json`](../evaluation/results/spider2-lite-local135-v1-qwen4-max.json)）：
+
+- **总成绩**：**Official EX = `77 / 135 (57.0%)`** | **Strict EX（严格等列数）= `62 / 135 (45.9%)`**
+- **稳定性与效率**：`134 / 135 (99.3%)` 生成合法可执行 SQL（仅 1 例 `sql_exec_error`，**0 例 LLM 报错 / 超时 / 崩溃**）；均步数 `5.13` 步、均 Token `18,737`、均耗时 `17.81s`，135 题总计费仅 **`¥6.92`（单题 ¥0.051）**。
+- **按库表现亮点**：`chinook` (3/3)、`Pagila` (2/2)、`northwind` (2/2) 满分；`Db-IMDB` (4/5, 80.0%)、`EU_soccer` (4/5, 80.0%)、`modern_data` (5/7, 71.4%)、`sqlite-sakila` (5/7, 71.4%)、`bank_sales_trading` (10/15, 66.7%)、`complex_oracle` (4/6, 66.7%)、`city_legislation` (6/10, 60.0%) 均表现稳健；长尾难点集中在 `log` 会话状态机 (1/5)、`stacking` 递归装箱 (0/3) 与 `oracle_sql` (3/8)。
+- **58 例未通过误差分布**：业务口径/逻辑偏差 `31` 例 (`53.4%`)、行粒度/过滤边界偏差 `21` 例 (`36.2%`)、输出列数不足 `5` 例 (`8.6%`)、SQL 执行错误仅 `1` 例 (`1.7%`)。

@@ -17,6 +17,10 @@
    - 基于 AST 重写实现单库零拷贝 **多租户行级隔离（RLS，阻断同名 CTE 遮蔽攻击）** 与 **敏感 PII 列拦截（Column RBAC，阻断 `SELECT *`、DuckDB 整行结构体别名投影与动态 `COLUMNS()` 通配）**；API 层内置 `scrypt` 认证、HMAC 会话令牌、全站 CSP 头与防跨租户投毒的 Badcase Few-shot 审核门控。
 5. **可执行分析技能沉淀（Executable Skills / SOP）**
    - 支持将验证通过的问数或二阶归因会话一键抽取为参数化蓝图，后续切换时间窗时 **0 次模型调用** 确定性重放，并实时套用当前调用者的 AST 行/列权限。
+6. **v0.5 生产级工程化、MCP 生态标准与任务级多模型路由**
+   - **可靠性与可观测性**（[`src/chatbi/observability.py`](src/chatbi/observability.py) / [`src/chatbi/engine/storage.py`](src/chatbi/engine/storage.py)）：SQLite WAL 每步持久化 Checkpoint（支持 `POST /api/v1/chat/resume` 崩溃/取消后无损断点续传）、查询类工具幂等、SSE 断连主动取消上游推理、OpenTelemetry 兼容 Span 追踪与 Prometheus `GET /api/v1/metrics`；
+   - **标准 MCP Server（Drop-in 查数防火墙）& 跨模型分层路由**（[`src/chatbi/mcp_server.py`](src/chatbi/mcp_server.py) / [`src/chatbi/model_router.py`](src/chatbi/model_router.py) / [`src/chatbi/orchestration/router.py`](src/chatbi/orchestration/router.py)）：提供 JSON-RPC 2.0 MCP 服务（`POST /api/v1/mcp` + stdio），支持独立 `validate_sql` 干跑预检与 `execute_readonly_sql`（内置 `observe / standard / strict` 三档语义护栏灰度、作用域/行号级定位与改写建议、且 RLS/RBAC 安全红线永不降级），外部 Agent（Claude Desktop / Cursor / LangGraph）可一行配置复用校验层而不接管其 Prompt；基于 `ModelCapabilityCatalog` + Pydantic 判别联合校验实现阿里云百炼/DeepSeek 多模型接入，并支持 Layer-1 结构规则 + Layer-2 `qwen-flash` 1–5 级语义评分（`CHATBI_ROUTER_THRESHOLD`）+ Layer-3 整轮干净重跑兜底；
+   - **零 Token OOD 拒答与 Spider 2.0-Lite 398 表扩展性验证**：前置 `QuerySlotProfile` 识别域外无数据指标并 0 Token Grounding 拒答；在 **Spider 2.0-Lite 28 库 398 张真实企业表**上接入百炼 `text-embedding-v3`，将 24k Token 全量 DDL 压缩至 `716` Token（−97.0%）的同时把表级召回从离线 Hash 的 `57.4%` 提升至 **`88.2%`**（全表集召回 `33.3% → 76.2%`）。
 
 ---
 

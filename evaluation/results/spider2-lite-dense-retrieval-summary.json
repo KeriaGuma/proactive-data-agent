@@ -1,0 +1,46 @@
+{
+  "benchmark": "Spider 2.0-Lite (Local SQLite Subset)",
+  "embedder": "http:text-embedding-v3",
+  "total_downloaded_dbs": 28,
+  "total_real_tables": 398,
+  "evaluated_gold_sql_tasks": 21,
+  "federated_398_tables_top10": {
+    "total_tables": 398,
+    "valid_tasks": 21,
+    "full_schema_tokens": 24003,
+    "modes": {
+      "bm25": {
+        "table_recall": 0.6912,
+        "full_table_set_recall": 0.5238,
+        "avg_context_tokens": 741.0,
+        "token_reduction_pct": 96.9
+      },
+      "vector": {
+        "table_recall": 0.8824,
+        "full_table_set_recall": 0.7619,
+        "avg_context_tokens": 716.1,
+        "token_reduction_pct": 97.0
+      },
+      "hybrid_rrf_fk": {
+        "table_recall": 0.8529,
+        "full_table_set_recall": 0.6667,
+        "avg_context_tokens": 737.0,
+        "token_reduction_pct": 96.9
+      }
+    }
+  },
+  "single_db_top6": {
+    "bm25": {
+      "avg_table_recall": 0.7768,
+      "full_table_set_recall": 0.5238
+    },
+    "vector": {
+      "avg_table_recall": 0.8007,
+      "full_table_set_recall": 0.5238
+    },
+    "hybrid_rrf_fk": {
+      "avg_table_recall": 0.8142,
+      "full_table_set_recall": 0.5714
+    }
+  }
+}

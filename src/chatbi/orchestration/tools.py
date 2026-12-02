@@ -1,6 +1,7 @@
 """Unified tool executor integrating semantic compilation, AST guardrails, Hybrid RAG, and deterministic memoization."""
 from __future__ import annotations
 
+import os
 from decimal import Decimal
 from pathlib import Path
 from typing import Callable
@@ -23,6 +24,8 @@ from chatbi.contracts import (
 )
 from chatbi.engine.cache import ExecutionCache
 from chatbi.engine.database import Database
+from chatbi.guardrails.sanity import audit_execution_result
+from chatbi.observability import METRICS
 from chatbi.engine.storage import Store
 from chatbi.guardrails.comparison import compile_comparison
 from chatbi.guardrails.output import (
@@ -35,7 +38,12 @@ from chatbi.guardrails.output import (
     validate_bindings,
 )
 from chatbi.guardrails.semantics import Catalog
-from chatbi.guardrails.sql_ast import inspect_sql_semantics
+from chatbi.guardrails.sql_ast import (
+    evaluate_guardrail_mode,
+    format_guardrail_error,
+    inspect_sql_semantics,
+    normalize_guardrail_mode,
+)
 
 
 class Empty(Strict):
@@ -49,7 +57,13 @@ class Lookup(Strict):
 class Query(Strict):
     plan: Plan | None = None
     sql: str | None = None
-    output: OutputPlan | None = None
+    output: OutputPlan | None = Field(
+        default=None,
+        description=(
+            "可选。仅在系统尚未绑定用户输出契约，或需要为 Top N 补全 order_by 时填写；"
+            "若前文已绑定用户输出契约，或当前为中间步骤查询，请务必省略此字段。"
+        ),
+    )
     bindings: dict[str, str] = Field(default_factory=dict, max_length=20)
     contract: Plan | None = Field(default=None)
 
@@ -165,6 +179,7 @@ class Tools:
         enforce_output: bool = True,
         policy: str = "planned",
         enable_cache: bool = True,
+        guardrail_mode: str | None = None,
         on_event: Callable[[StreamEvent], None] | None = None,
     ):
         if semantic_mode not in {"text", "checked"}:
@@ -185,6 +200,9 @@ class Tools:
         self.structured = semantic_mode == "checked"
         self.enforce_output = enforce_output
         self.policy = policy
+        self.guardrail_mode = normalize_guardrail_mode(
+            guardrail_mode if guardrail_mode is not None else os.getenv("CHATBI_GUARDRAIL_MODE", "strict")
+        )
         self.cache = ExecutionCache(store) if enable_cache else None
         self.on_event = on_event
 
@@ -348,7 +366,11 @@ class Tools:
                 setattr(obj, field_name, self.catalog.normalize(val))
 
         if name == "inspect_schema":
-            return {"dialect": self.db.dialect, "columns": self.db.schema()}
+            return {
+                "dialect": self.db.dialect,
+                "columns": self.db.schema(),
+                "value_profiles": self.db.profile_schema(),
+            }
         if name == "lookup_semantics":
             return self.catalog.context(self.structured)
         if name == "retrieve_knowledge":
@@ -387,20 +409,36 @@ class Tools:
             plan = obj.plan
             if self.semantic_mode == "text" and plan:
                 raise ValueError("文本语义对照组禁用结构化编译器，请编写 SQL")
+            guardrail_warnings: list[dict] = []
             if plan:
                 sql, checks = self.catalog.compile(plan)
                 cache_kind, cache_spec = "compiled_plan", plan.model_dump(mode="json")
             else:
                 sql = obj.sql
                 inspected = inspect_sql_semantics(sql, state.question, self.db.schema(), obj.contract, self.catalog)
-                if any(c["status"] == "failed" for c in inspected):
-                    reasons = "; ".join(f"{c['name']}: {c['detail']}" for c in inspected if c["status"] == "failed")
-                    raise ValueError(f"business_check: {reasons}")
+                blocking, guardrail_warnings = evaluate_guardrail_mode(inspected, self.guardrail_mode)
+                if blocking:
+                    for b in blocking:
+                        METRICS.inc("chatbi_guardrail_rejections_total", reason=b["name"])
+                    blocked_rules = state.workflow_data.setdefault("guardrail_blocked_rules", [])
+                    for b in blocking:
+                        if b["name"] not in blocked_rules:
+                            blocked_rules.append(b["name"])
+                    raise ValueError(f"business_check: {format_guardrail_error(blocking)}")
+                for w in guardrail_warnings:
+                    METRICS.inc("chatbi_guardrail_warnings_total", reason=w["name"], mode=self.guardrail_mode)
                 checks = [Check.model_validate(c) for c in inspected]
                 cache_kind, cache_spec = "free_sql", sql
 
             state.workflow_data["output_locked"] = True
             table, cache_hit = self._execute_with_memo(state, cache_kind, cache_spec, sql)
+            repaired_rules: list[str] = list(state.workflow_data.pop("guardrail_blocked_rules", []))
+            if repaired_rules and not guardrail_warnings:
+                for rule_name in repaired_rules:
+                    METRICS.inc("chatbi_guardrail_repairs_total", reason=rule_name)
+            sanity_warnings = audit_execution_result(sql, table, self.db.dialect)
+            for w in sanity_warnings:
+                METRICS.inc("chatbi_sanity_warnings_total", kind=w["kind"])
             payload = {
                 "table": table,
                 "sql": sql,
@@ -412,12 +450,13 @@ class Tools:
                 "cache_hit": cache_hit,
                 "row_scope": query_scope(sql, self.db.dialect),
                 "output_bindings": bindings,
+                **({"sanity_warnings": sanity_warnings} if sanity_warnings else {}),
             }
             aid = self.store.put(state, "query", payload)
             if plan:
                 state.plans.append({"artifact": aid, **plan.model_dump()})
                 state.workflow_data.setdefault("compiled_query_artifacts", []).append(aid)
-            return {
+            resp = {
                 "artifact": aid,
                 "columns": table.columns,
                 "preview": table.rows[:20],
@@ -427,6 +466,14 @@ class Tools:
                 "checks": payload["checks"],
                 "sql": sql,
             }
+            if guardrail_warnings:
+                resp["guardrail_warnings"] = guardrail_warnings
+                resp["guardrail_mode"] = self.guardrail_mode
+            if repaired_rules and not guardrail_warnings:
+                resp["guardrail_repaired"] = repaired_rules
+            if sanity_warnings:
+                resp["sanity_warnings"] = sanity_warnings
+            return resp
         if name == "execute_comparison":
             sql, output, plan_meta, checks = compile_comparison(self.catalog, obj.comparison)
             self.bind_output(state, output, {})
@@ -561,6 +608,25 @@ class Tools:
         if name == "finalize_analysis":
             validate_bindings(state.output_plan, obj.bindings)
             item = self.current_artifact(state, obj.artifact)
+            item_sanity = item.get("sanity_warnings") or []
+            reviewed = state.workflow_data.setdefault("sanity_reviewed_artifacts", [])
+            if (
+                item_sanity
+                and self.guardrail_mode in {"standard", "strict"}
+                and not state.workflow_data.get("final_step_wrapup")
+                and obj.artifact not in reviewed
+            ):
+                reviewed.append(obj.artifact)
+                state.workflow_data["pending_sanity_repairs"] = [w["kind"] for w in item_sanity]
+                METRICS.inc("chatbi_guardrail_rejections_total", reason="sanity_gate")
+                summary = "; ".join(f"{w['kind']}: {w['detail']}" for w in item_sanity)
+                raise ValueError(
+                    f"sanity_gate: 交付产物 {obj.artifact} 触发高风险结果合理性警告（{summary}）。"
+                    "请先重新核查并修正 SQL；若确认业务数据确实如此，再次调用 finalize_analysis 提交即可放行。"
+                )
+            if not item_sanity and state.workflow_data.get("pending_sanity_repairs"):
+                for kind in state.workflow_data.pop("pending_sanity_repairs"):
+                    METRICS.inc("chatbi_guardrail_repairs_total", rule=f"sanity:{kind}")
             delivered_id = obj.artifact
             out_table = Table.model_validate(item["table"])
             out_meta = None

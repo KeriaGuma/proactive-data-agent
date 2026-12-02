@@ -225,6 +225,7 @@ class Database:
     """Read-only DuckDB / PostgreSQL execution engine with timeout interruption, AST RLS, and column RBAC."""
 
     _schema_cache: dict[str, list[dict]] = {}
+    _profile_cache: dict[tuple, dict[str, dict[str, list[str]]]] = {}
     _schema_lock = threading.Lock()
 
     def __init__(
@@ -325,7 +326,66 @@ class Database:
                 self._schema_cache[ident] = cols
         return list(cols)
 
-    def execute(self, sql: str) -> Table:
+    def profile_schema(
+        self,
+        *,
+        max_enum_values: int = 8,
+        max_enum_cardinality: int = 80,
+    ) -> dict[str, dict[str, list[str]]]:
+        """Return cached, tenant-scoped, PII-safe low-cardinality enum value samples per table.column."""
+        scope = self.tenant_scope
+        cache_key = (
+            self.identity() or self.location,
+            scope.principal,
+            scope.dimension,
+            tuple(sorted(scope.allowed_values)),
+        )
+        with self._schema_lock:
+            cached = self._profile_cache.get(cache_key)
+            if cached is not None:
+                return {t: dict(cols) for t, cols in cached.items()}
+
+        restricted_map: dict[str, set[str]] = {}
+        if not scope.unrestricted:
+            for tbl, cols in (self.restricted_columns or {}).items():
+                restricted_map[tbl.lower()] = {c.lower() for c in cols}
+
+        profiles: dict[str, dict[str, list[str]]] = {}
+        for col_meta in self.schema():
+            tbl = col_meta["table"]
+            col = col_meta["column"]
+            dtype = str(col_meta.get("type", "")).upper()
+            # Only profile string/text categorical columns; skip IDs and restricted PII columns
+            if not any(tok in dtype for tok in ("CHAR", "TEXT", "STR", "VARCHAR")):
+                continue
+            low_col = col.lower()
+            if low_col.endswith("_id") or low_col == "id" or "zip" in low_col or "message" in low_col or "comment" in low_col:
+                continue
+            if low_col in restricted_map.get(tbl.lower(), set()):
+                continue
+            try:
+                sql = (
+                    f'SELECT DISTINCT "{col}" AS v FROM "{tbl}" '
+                    f'WHERE "{col}" IS NOT NULL ORDER BY 1 LIMIT {max_enum_cardinality + 1}'
+                )
+                res = self.execute(sql)
+                vals = [str(r[0]) for r in res.rows if r and r[0] is not None]
+                if not vals or len(vals) > max_enum_cardinality:
+                    continue
+                if any(len(v) > 48 for v in vals[:max_enum_values]):
+                    continue
+                profiles.setdefault(tbl, {})[col] = vals[:max_enum_values]
+            except Exception:
+                continue
+
+        with self._schema_lock:
+            if len(self._profile_cache) > 64:
+                self._profile_cache.clear()
+            self._profile_cache[cache_key] = profiles
+        return {t: dict(cols) for t, cols in profiles.items()}
+
+    def prepare_sql(self, sql: str) -> tuple[str, str]:
+        """Validate read-only safety, enforce Column RBAC, bound detail LIMIT, and rewrite AST tenant RLS."""
         known = {r["table"] for r in self.schema()}
         # Semantic compiler emits DuckDB dialect SQL; allow either DuckDB or native Postgres on Postgres backends
         parse_dialect = self.dialect
@@ -340,6 +400,10 @@ class Database:
         enforce_column_rbac(sql, self.tenant_scope, self.restricted_columns, parse_dialect)
         bounded_sql = enforce_detail_limit(sql, self.detail_limit, parse_dialect)
         effective_sql = inject_tenant_rls(bounded_sql, self.tenant_scope, self.rls_policies, parse_dialect)
+        return effective_sql, parse_dialect
+
+    def execute(self, sql: str) -> Table:
+        effective_sql, parse_dialect = self.prepare_sql(sql)
         with self.connect() as c:
             timer = None if self.postgres else threading.Timer(self.timeout, c.interrupt)
             if timer:

@@ -1,0 +1,46 @@
+{
+  "benchmark": "schema_scaling_noise_injection",
+  "cases": 16,
+  "levels": [
+    {
+      "noise_tables": 0,
+      "total_tables": 9,
+      "full_schema_prompt_tokens": 970,
+      "hybrid_rag_avg_tokens": 935.4,
+      "token_reduction_pct": 3.6,
+      "table_set_recall": 0.75,
+      "fk_joinable_rate": 0.75,
+      "metric_recall_at_4": 1.0
+    },
+    {
+      "noise_tables": 50,
+      "total_tables": 59,
+      "full_schema_prompt_tokens": 5192,
+      "hybrid_rag_avg_tokens": 935.4,
+      "token_reduction_pct": 82.0,
+      "table_set_recall": 0.75,
+      "fk_joinable_rate": 0.75,
+      "metric_recall_at_4": 1.0
+    },
+    {
+      "noise_tables": 100,
+      "total_tables": 109,
+      "full_schema_prompt_tokens": 9442,
+      "hybrid_rag_avg_tokens": 935.4,
+      "token_reduction_pct": 90.1,
+      "table_set_recall": 0.75,
+      "fk_joinable_rate": 0.75,
+      "metric_recall_at_4": 1.0
+    },
+    {
+      "noise_tables": 200,
+      "total_tables": 209,
+      "full_schema_prompt_tokens": 18224,
+      "hybrid_rag_avg_tokens": 935.4,
+      "token_reduction_pct": 94.9,
+      "table_set_recall": 0.75,
+      "fk_joinable_rate": 0.75,
+      "metric_recall_at_4": 1.0
+    }
+  ]
+}

@@ -5,12 +5,110 @@ Unlike ad-hoc benchmark heuristics, all rules are driven by relational grain met
 """
 from __future__ import annotations
 
-from typing import Any
+import re
+from typing import Any, Literal
 
 import sqlglot
 from sqlglot import exp
 
 from chatbi.contracts import Plan
+
+GuardrailMode = Literal["observe", "standard", "strict"]
+GUARDRAIL_MODES: tuple[GuardrailMode, ...] = ("observe", "standard", "strict")
+_MODE_RANK: dict[str, int] = {"observe": 0, "standard": 1, "strict": 2}
+
+
+def normalize_guardrail_mode(mode: str | None, default: GuardrailMode = "strict") -> GuardrailMode:
+    val = (mode or default).strip().lower()
+    if val not in _MODE_RANK:
+        raise ValueError(f"未知护栏灰度模式: {mode!r}，可选值: {', '.join(GUARDRAIL_MODES)}")
+    return val  # type: ignore[return-value]
+
+
+def effective_guardrail_mode(server_mode: str, requested_mode: str | None = None) -> GuardrailMode:
+    """Resolve effective mode while preventing external callers from downgrading server policy."""
+    base = normalize_guardrail_mode(server_mode)
+    if not requested_mode:
+        return base
+    req = normalize_guardrail_mode(requested_mode)
+    return req if _MODE_RANK[req] >= _MODE_RANK[base] else base
+
+
+def evaluate_guardrail_mode(
+    checks: list[dict[str, Any]],
+    mode: str = "strict",
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Partition failed semantic checks into (blocking, warnings) according to rollout mode."""
+    resolved = normalize_guardrail_mode(mode)
+    failed = [c for c in checks if c.get("status") == "failed"]
+    if not failed:
+        return [], []
+    if resolved == "observe":
+        return [], failed
+    if resolved == "standard":
+        blocking = [c for c in failed if c.get("severity", "hard") == "hard"]
+        warnings = [c for c in failed if c.get("severity", "hard") != "hard"]
+        return blocking, warnings
+    return failed, []
+
+
+def format_guardrail_error(blocking: list[dict[str, Any]]) -> str:
+    """Format blocking AST checks with scope, line number, and minimal suggested fix for Agent self-repair."""
+    parts: list[str] = []
+    for c in blocking:
+        loc = c.get("location") or {}
+        loc_tags: list[str] = []
+        if loc.get("scope"):
+            loc_tags.append(f"scope={loc['scope']}")
+        if loc.get("line"):
+            loc_tags.append(f"line {loc['line']}")
+        loc_prefix = f"[{', '.join(loc_tags)}] " if loc_tags else ""
+        fix_suffix = f" | 建议修复: {c['suggested_fix']}" if c.get("suggested_fix") else ""
+        parts.append(f"{c['name']}: {loc_prefix}{c['detail']}{fix_suffix}")
+    return "; ".join(parts)
+
+
+def _select_scope_name(select: exp.Select) -> str:
+    parent = select.parent
+    while parent is not None:
+        if isinstance(parent, exp.CTE):
+            return parent.alias_or_name or "cte"
+        if isinstance(parent, exp.Subquery):
+            return parent.alias_or_name or "subquery"
+        parent = parent.parent
+    return "main_query"
+
+
+def _find_line(sql: str, tokens: list[str], *, scope_hint: str | None = None) -> int | None:
+    lines = sql.splitlines()
+    if not lines:
+        return None
+    start_idx = 0
+    if scope_hint and scope_hint not in {"main_query", "cte", "subquery"}:
+        pat = re.compile(rf"\b{re.escape(scope_hint)}\b", re.IGNORECASE)
+        for idx, line in enumerate(lines):
+            if pat.search(line):
+                start_idx = idx
+                break
+    cleaned = [t for t in tokens if t]
+    if not cleaned:
+        return start_idx + 1
+    patterns = [re.compile(rf"\b{re.escape(tok)}\b", re.IGNORECASE) for tok in cleaned]
+    # Prefer a line matching a JOIN/FROM/WHERE clause with one of the target tokens
+    for idx in range(start_idx, len(lines)):
+        line = lines[idx]
+        if any(p.search(line) for p in patterns) and re.search(r"\b(JOIN|FROM|WHERE)\b", line, re.IGNORECASE):
+            return idx + 1
+    for idx in range(start_idx, len(lines)):
+        line = lines[idx]
+        if any(p.search(line) for p in patterns):
+            return idx + 1
+    return start_idx + 1
+
+
+def _snippet(node: exp.Expression, dialect: str = "duckdb", max_len: int = 140) -> str:
+    text = " ".join(node.sql(dialect=dialect).split())
+    return text if len(text) <= max_len else text[: max_len - 3] + "..."
 
 
 def _unwrap(node: exp.Expression | None) -> exp.Expression | None:
@@ -191,12 +289,27 @@ def inspect_sql_semantics(
     schema: list[dict],
     contract: Plan | None = None,
     catalog=None,
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     """Perform general AST-level grain fan-out and mandatory entity filter checks across all scopes."""
-    checks: list[dict[str, str]] = []
+    checks: list[dict[str, Any]] = []
 
-    def add(name: str, status: str, detail: str) -> None:
-        checks.append({"name": name, "status": status, "detail": detail})
+    def add(
+        name: str,
+        status: str,
+        detail: str,
+        *,
+        severity: Literal["hard", "soft"] | None = None,
+        location: dict[str, Any] | None = None,
+        suggested_fix: str | None = None,
+    ) -> None:
+        item: dict[str, Any] = {"name": name, "status": status, "detail": detail}
+        if severity is not None:
+            item["severity"] = severity
+        if location is not None:
+            item["location"] = location
+        if suggested_fix is not None:
+            item["suggested_fix"] = suggested_fix
+        checks.append(item)
 
     dialect = "duckdb"
     tree = sqlglot.parse_one(sql, read=dialect)
@@ -206,7 +319,7 @@ def inspect_sql_semantics(
     if contract is not None and catalog is not None:
         for c in catalog.check(contract):
             if c.name in {"version", "time_range"} and c.status == "failed":
-                add(f"contract_{c.name}", "failed", c.detail)
+                add(f"contract_{c.name}", "failed", c.detail, severity="hard")
 
     # 1. Recursive Chasm-Trap / 1:N Multi-Fact Fan-Out Check across every SELECT scope (CTEs + subqueries + outer)
     cte_map = _cte_grain_map(tree, entities)
@@ -214,33 +327,75 @@ def inspect_sql_semantics(
     for select in tree.find_all(exp.Select):
         source_metas = _direct_source_metas(select, entities, cte_map)
         unagg_by_parent: dict[str, list[str]] = {}
-        upstream_fanned: tuple[str, list[str]] | None = None
+        parent_key_by_parent: dict[str, str] = {}
+        upstream_fanned: tuple[str, list[str], str] | None = None
         for sname, meta in source_metas:
             if meta.get("already_fanned_out"):
-                upstream_fanned = (meta.get("parent_entity") or "root", meta.get("joined_facts", [sname]))
+                upstream_fanned = (
+                    meta.get("parent_entity") or "root",
+                    meta.get("joined_facts", [sname]),
+                    sname,
+                )
             elif meta.get("one_to_many_fact"):
                 parent = meta.get("parent_entity") or "root"
                 origin = meta.get("origin", sname)
+                if meta.get("parent_key"):
+                    parent_key_by_parent[parent] = str(meta["parent_key"])
                 if origin not in unagg_by_parent.setdefault(parent, []):
                     unagg_by_parent[parent].append(origin)
         if _has_row_sensitive_agg(select):
+            scope_name = _select_scope_name(select)
             if upstream_fanned is not None:
                 fanout_detected = True
+                parent_name, joined_facts, upstream_source = upstream_fanned
+                pkey = next(
+                    (
+                        str(entities.get(t, {}).get("parent_key"))
+                        for t in joined_facts
+                        if entities.get(t, {}).get("parent_key")
+                    ),
+                    f"{parent_name}_id",
+                )
+                line_no = _find_line(sql, [*joined_facts, upstream_source], scope_hint=upstream_source)
                 add(
                     "join_fanout",
                     "failed",
-                    f"检测到 1:N 多事实表连接放大风险（Chasm Trap）：上游 CTE/子查询直接裸连了未按 {upstream_fanned[0]} 主键预聚合的 {upstream_fanned[1]}，外层聚合会导致 SUM/AVG/COUNT 乘法失真；请先分别按主键预聚合。",
+                    f"检测到 1:N 多事实表连接放大风险（Chasm Trap）：上游 CTE/子查询直接裸连了未按 {parent_name} 主键预聚合的 {joined_facts}，外层聚合会导致 SUM/AVG/COUNT 乘法失真；请先分别按主键预聚合。",
+                    severity="hard",
+                    location={
+                        "scope": upstream_source,
+                        "tables": list(joined_facts),
+                        "line": line_no,
+                        "snippet": _snippet(select, dialect),
+                    },
+                    suggested_fix=(
+                        f"拆分上游 {upstream_source}，将 {', '.join(joined_facts)} 分别在独立 CTE 中按 {pkey} "
+                        f"预聚合（GROUP BY {pkey}）后再 JOIN。"
+                    ),
                 )
             for parent, joined_facts in unagg_by_parent.items():
                 if len(joined_facts) >= 2:
                     fanout_detected = True
+                    pkey = parent_key_by_parent.get(parent) or f"{parent}_id"
+                    line_no = _find_line(sql, joined_facts, scope_hint=scope_name)
                     add(
                         "join_fanout",
                         "failed",
                         f"检测到 1:N 多事实表连接放大风险（Chasm Trap）：同一查询作用域直接连接了未按 {parent} 主键预聚合的 {joined_facts}，会导致 SUM/AVG/COUNT 乘法失真；请先在独立 CTE 中按主键预聚合或改用 EXISTS。",
+                        severity="hard",
+                        location={
+                            "scope": scope_name,
+                            "tables": list(joined_facts),
+                            "line": line_no,
+                            "snippet": _snippet(select, dialect),
+                        },
+                        suggested_fix=(
+                            f"将 {joined_facts[0]} 与 {joined_facts[1]} 分别在独立 CTE 中按 {pkey} 预聚合"
+                            f"（如 WITH {joined_facts[0]}_agg AS (SELECT {pkey}, ... FROM {joined_facts[0]} GROUP BY {pkey})）后再 JOIN。"
+                        ),
                     )
     if not fanout_detected:
-        add("join_fanout", "passed", "所有 SELECT/CTE 作用域均未发现多张未预聚合 1:N 事实表裸连放大")
+        add("join_fanout", "passed", "所有 SELECT/CTE 作用域均未发现多张未预聚合 1:N 事实表裸连放大", severity="hard")
 
     # 2. Mandatory Entity Status Filter Check across all scopes (CTE-aware & UNION-branch-aware!)
     requires_valid_orders = (
@@ -281,7 +436,7 @@ def inspect_sql_semantics(
             elif isinstance(cur, exp.Select):
                 top_branches.append(cur)
 
-        branch_results: list[tuple[set[str], bool]] = []
+        branch_results: list[tuple[exp.Select, set[str], bool]] = []
         for branch in top_branches:
             b_tables = {t.name for t in branch.find_all(exp.Table)}
             if "orders" not in b_tables and not (b_tables & cte_touches_orders):
@@ -296,18 +451,40 @@ def inspect_sql_semantics(
                 exc, ment = _status_excluded_in_atoms(_select_predicates(sel), status_col)
                 b_exc |= exc
                 b_ment = b_ment or ment
-            branch_results.append((b_exc, b_ment))
+            branch_results.append((branch, b_exc, b_ment))
 
-        if branch_results and all(required_excluded <= b_exc for b_exc, _ in branch_results):
-            add("mandatory_entity_filter", "passed", f"已在查询作用域中排除无效状态 {sorted(required_excluded)}")
-        elif any(not b_ment for _, b_ment in branch_results):
+        if branch_results and all(required_excluded <= b_exc for _, b_exc, _ in branch_results):
+            add(
+                "mandatory_entity_filter",
+                "passed",
+                f"已在查询作用域中排除无效状态 {sorted(required_excluded)}",
+                severity="soft",
+            )
+        elif any(not b_ment for _, _, b_ment in branch_results):
+            missing_branch = next(b for b, _, b_ment in branch_results if not b_ment)
+            b_scope = _select_scope_name(missing_branch)
+            excluded_sql = ", ".join(f"'{s}'" for s in sorted(required_excluded))
+            line_no = _find_line(sql, ["orders"], scope_hint=b_scope)
             add(
                 "mandatory_entity_filter",
                 "failed",
                 f"当前指标或问题要求有效订单，但存在查询分支未对 orders.{status_col} 排除 {sorted(required_excluded)}",
+                severity="soft",
+                location={
+                    "scope": b_scope,
+                    "tables": ["orders"],
+                    "line": line_no,
+                    "snippet": _snippet(missing_branch, dialect),
+                },
+                suggested_fix=f"在涉及 orders 的查询分支中补充过滤条件: orders.{status_col} NOT IN ({excluded_sql})",
             )
         else:
-            add("mandatory_entity_filter", "not_covered", f"已包含 {status_col} 条件，但表达式形态未静态证明等价")
+            add(
+                "mandatory_entity_filter",
+                "not_covered",
+                f"已包含 {status_col} 条件，但表达式形态未静态证明等价",
+                severity="soft",
+            )
 
     # 3. Contract Time Attribution & Child-Grain Collapse Check (when explicit contract is supplied)
     if contract is not None and catalog is not None and contract.metric in catalog.contracts:
@@ -320,17 +497,30 @@ def inspect_sql_semantics(
             "order_delivered_carrier_date",
         }
         used_date_cols: set[str] = set()
+        first_mismatch_select: exp.Select | None = None
         for select in tree.find_all(exp.Select):
             for atom in _select_predicates(select):
                 if isinstance(atom, (exp.GTE, exp.GT, exp.LT, exp.LTE)) and _lit_str(atom.expression):
                     col = _col_name(atom.this)
                     if col in time_columns:
                         used_date_cols.add(col)
+                        if expected_time and col != expected_time and first_mismatch_select is None:
+                            first_mismatch_select = select
         if expected_time and used_date_cols and expected_time not in used_date_cols:
+            scope_name = _select_scope_name(first_mismatch_select) if first_mismatch_select else "main_query"
+            line_no = _find_line(sql, sorted(used_date_cols), scope_hint=scope_name)
             add(
                 "contract_time_column",
                 "failed",
                 f"SQL 时间过滤字段 {sorted(used_date_cols)} 与指标 {contract.metric} 归属字段 {expected_time} 冲突",
+                severity="hard",
+                location={
+                    "scope": scope_name,
+                    "columns": sorted(used_date_cols),
+                    "line": line_no,
+                    "snippet": _snippet(first_mismatch_select, dialect) if first_mismatch_select else sql[:140],
+                },
+                suggested_fix=f"将时间过滤字段 {', '.join(sorted(used_date_cols))} 替换为指标 {contract.metric} 的规范归属字段 {expected_time}",
             )
 
     add("semantic_coverage", "not_covered", "已完成通用 AST 扇出放大、实体状态与时间归属护栏检查；自由 SQL 任意代数等价性不做过度宣称")

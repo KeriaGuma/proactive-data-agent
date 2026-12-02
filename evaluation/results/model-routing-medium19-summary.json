@@ -1,0 +1,337 @@
+{
+  "benchmark": "olist_dev_clear_medium",
+  "difficulty": "medium",
+  "limit": 19,
+  "arms": [
+    {
+      "arm": "qwen-plus",
+      "passed": 8,
+      "total": 19,
+      "accuracy": 0.4211,
+      "avg_steps": 4.79,
+      "avg_tokens": 43258.4,
+      "avg_latency_s": 21.49,
+      "est_cost_rmb": 0.67368,
+      "escalation_rate": null,
+      "details": [
+        {
+          "id": "OL010",
+          "passed": true,
+          "reason": "matched",
+          "steps": 3,
+          "tokens": 26223,
+          "latency_s": 11.77
+        },
+        {
+          "id": "OL017",
+          "passed": true,
+          "reason": "matched",
+          "steps": 2,
+          "tokens": 17488,
+          "latency_s": 4.38
+        },
+        {
+          "id": "OL020",
+          "passed": true,
+          "reason": "matched",
+          "steps": 2,
+          "tokens": 17982,
+          "latency_s": 5.42
+        },
+        {
+          "id": "OL021",
+          "passed": false,
+          "reason": "values",
+          "steps": 9,
+          "tokens": 91080,
+          "latency_s": 30.44
+        },
+        {
+          "id": "OL029",
+          "passed": false,
+          "reason": "failed",
+          "steps": 10,
+          "tokens": 93848,
+          "latency_s": 42.14
+        },
+        {
+          "id": "OL030",
+          "passed": false,
+          "reason": "failed",
+          "steps": 5,
+          "tokens": 44076,
+          "latency_s": 16.28
+        },
+        {
+          "id": "OL034",
+          "passed": false,
+          "reason": "failed",
+          "steps": 3,
+          "tokens": 17246,
+          "latency_s": 7.88
+        },
+        {
+          "id": "OL038",
+          "passed": false,
+          "reason": "budget_exhausted",
+          "steps": 12,
+          "tokens": 111586,
+          "latency_s": 61.48
+        },
+        {
+          "id": "OL039",
+          "passed": false,
+          "reason": "failed",
+          "steps": 3,
+          "tokens": 26109,
+          "latency_s": 11.39
+        },
+        {
+          "id": "OL042",
+          "passed": true,
+          "reason": "matched",
+          "steps": 3,
+          "tokens": 27977,
+          "latency_s": 18.38
+        },
+        {
+          "id": "OL043",
+          "passed": false,
+          "reason": "failed",
+          "steps": 6,
+          "tokens": 56259,
+          "latency_s": 52.34
+        },
+        {
+          "id": "OL047",
+          "passed": true,
+          "reason": "matched",
+          "steps": 6,
+          "tokens": 56885,
+          "latency_s": 29.91
+        },
+        {
+          "id": "OL056",
+          "passed": false,
+          "reason": "failed",
+          "steps": 6,
+          "tokens": 44477,
+          "latency_s": 20.04
+        },
+        {
+          "id": "OL058",
+          "passed": false,
+          "reason": "values",
+          "steps": 5,
+          "tokens": 45306,
+          "latency_s": 18.12
+        },
+        {
+          "id": "OL061",
+          "passed": true,
+          "reason": "matched",
+          "steps": 2,
+          "tokens": 17934,
+          "latency_s": 9.73
+        },
+        {
+          "id": "OL064",
+          "passed": true,
+          "reason": "matched",
+          "steps": 3,
+          "tokens": 26343,
+          "latency_s": 15.84
+        },
+        {
+          "id": "OL067",
+          "passed": true,
+          "reason": "matched",
+          "steps": 2,
+          "tokens": 17928,
+          "latency_s": 9.66
+        },
+        {
+          "id": "OL076",
+          "passed": false,
+          "reason": "failed",
+          "steps": 6,
+          "tokens": 57309,
+          "latency_s": 33.7
+        },
+        {
+          "id": "OL078",
+          "passed": false,
+          "reason": "failed",
+          "steps": 3,
+          "tokens": 25853,
+          "latency_s": 9.37
+        }
+      ]
+    },
+    {
+      "arm": "qwen-max",
+      "passed": 9,
+      "total": 19,
+      "accuracy": 0.4737,
+      "avg_steps": 4.74,
+      "avg_tokens": 44154.6,
+      "avg_latency_s": 35.1,
+      "est_cost_rmb": 2.16219,
+      "escalation_rate": null,
+      "details": [
+        {
+          "id": "OL010",
+          "passed": false,
+          "reason": "failed",
+          "steps": 4,
+          "tokens": 35682,
+          "latency_s": 25.13
+        },
+        {
+          "id": "OL017",
+          "passed": true,
+          "reason": "matched",
+          "steps": 4,
+          "tokens": 36656,
+          "latency_s": 26.72
+        },
+        {
+          "id": "OL020",
+          "passed": true,
+          "reason": "matched",
+          "steps": 3,
+          "tokens": 27524,
+          "latency_s": 21.72
+        },
+        {
+          "id": "OL021",
+          "passed": false,
+          "reason": "failed",
+          "steps": 8,
+          "tokens": 75933,
+          "latency_s": 48.98
+        },
+        {
+          "id": "OL029",
+          "passed": false,
+          "reason": "failed",
+          "steps": 8,
+          "tokens": 76903,
+          "latency_s": 61.64
+        },
+        {
+          "id": "OL030",
+          "passed": true,
+          "reason": "matched",
+          "steps": 3,
+          "tokens": 26555,
+          "latency_s": 19.09
+        },
+        {
+          "id": "OL034",
+          "passed": true,
+          "reason": "matched",
+          "steps": 5,
+          "tokens": 48313,
+          "latency_s": 42.2
+        },
+        {
+          "id": "OL038",
+          "passed": true,
+          "reason": "matched",
+          "steps": 5,
+          "tokens": 46290,
+          "latency_s": 34.24
+        },
+        {
+          "id": "OL039",
+          "passed": false,
+          "reason": "awaiting_user",
+          "steps": 2,
+          "tokens": 17210,
+          "latency_s": 9.24
+        },
+        {
+          "id": "OL042",
+          "passed": true,
+          "reason": "matched",
+          "steps": 2,
+          "tokens": 18651,
+          "latency_s": 14.52
+        },
+        {
+          "id": "OL043",
+          "passed": true,
+          "reason": "matched",
+          "steps": 7,
+          "tokens": 69251,
+          "latency_s": 59.9
+        },
+        {
+          "id": "OL047",
+          "passed": false,
+          "reason": "budget_exhausted",
+          "steps": 11,
+          "tokens": 101659,
+          "latency_s": 90.1
+        },
+        {
+          "id": "OL056",
+          "passed": false,
+          "reason": "values",
+          "steps": 4,
+          "tokens": 36133,
+          "latency_s": 25.61
+        },
+        {
+          "id": "OL058",
+          "passed": false,
+          "reason": "values",
+          "steps": 6,
+          "tokens": 55993,
+          "latency_s": 38.52
+        },
+        {
+          "id": "OL061",
+          "passed": true,
+          "reason": "matched",
+          "steps": 3,
+          "tokens": 27064,
+          "latency_s": 23.28
+        },
+        {
+          "id": "OL064",
+          "passed": true,
+          "reason": "matched",
+          "steps": 3,
+          "tokens": 26654,
+          "latency_s": 18.43
+        },
+        {
+          "id": "OL067",
+          "passed": false,
+          "reason": "values",
+          "steps": 3,
+          "tokens": 27034,
+          "latency_s": 22.08
+        },
+        {
+          "id": "OL076",
+          "passed": false,
+          "reason": "values",
+          "steps": 4,
+          "tokens": 40188,
+          "latency_s": 50.63
+        },
+        {
+          "id": "OL078",
+          "passed": false,
+          "reason": "values",
+          "steps": 5,
+          "tokens": 45244,
+          "latency_s": 34.87
+        }
+      ]
+    }
+  ]
+}

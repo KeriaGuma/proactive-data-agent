@@ -63,6 +63,9 @@ class Check(Strict):
     name: str
     status: Literal["passed", "failed", "not_covered"]
     detail: str
+    severity: Literal["hard", "soft"] | None = None
+    location: dict[str, Any] | None = None
+    suggested_fix: str | None = None
 
 
 class OutputColumn(Strict):
@@ -199,11 +202,16 @@ class StreamEvent(Strict):
     event: Literal[
         "route_selected",
         "context_retrieved",
+        "context_compacted",
         "ambiguity_check",
         "model_step",
+        "model_fallback",
         "tool_result",
         "cache_hit",
         "hypothesis_update",
+        "checkpoint_resumed",
+        "cancelled",
+        "ood_refused",
         "completed",
         "awaiting_user",
         "error",

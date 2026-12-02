@@ -160,6 +160,40 @@ class Store:
                     event_id TEXT PRIMARY KEY,
                     created REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS run_checkpoints(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    step INTEGER NOT NULL,
+                    node TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    created REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_checkpoints_session_run
+                    ON run_checkpoints(session_id, run_id, step DESC, id DESC);
+                CREATE TABLE IF NOT EXISTS tool_idempotency(
+                    idempotency_key TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    created REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_idempotency_run ON tool_idempotency(run_id);
+                CREATE TABLE IF NOT EXISTS trace_spans(
+                    span_id TEXT PRIMARY KEY,
+                    trace_id TEXT NOT NULL,
+                    parent_span_id TEXT,
+                    session_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    duration_ms REAL NOT NULL,
+                    attributes TEXT NOT NULL,
+                    created REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_spans_session_run ON trace_spans(session_id, run_id, created);
                 """
             )
 
@@ -609,3 +643,150 @@ class Store:
                 (event_id, time.time()),
             )
             return cur.rowcount == 1
+
+    # --- Phase 1: Per-step Checkpoints, Tool Idempotency & Trace Spans ---
+
+    def save_checkpoint(self, state: State, node: str = "step") -> int:
+        now = time.time()
+        with self.connect() as c:
+            cur = c.execute(
+                "INSERT INTO run_checkpoints(run_id, session_id, step, node, status, state, created) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (state.run_id, state.session_id, state.steps, node, str(state.status), dumps(state), now),
+            )
+            return int(cur.lastrowid)
+
+    def latest_checkpoint(self, session_id: str, run_id: str | None = None) -> tuple[State, dict] | None:
+        with self.connect() as c:
+            if run_id:
+                row = c.execute(
+                    "SELECT id, run_id, step, node, status, state, created FROM run_checkpoints "
+                    "WHERE session_id=? AND run_id=? ORDER BY step DESC, id DESC LIMIT 1",
+                    (session_id, run_id),
+                ).fetchone()
+            else:
+                row = c.execute(
+                    "SELECT id, run_id, step, node, status, state, created FROM run_checkpoints "
+                    "WHERE session_id=? ORDER BY id DESC LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+        if not row:
+            return None
+        meta = {
+            "checkpoint_id": row[0],
+            "run_id": row[1],
+            "step": row[2],
+            "node": row[3],
+            "status": row[4],
+            "created": row[6],
+        }
+        return State.model_validate_json(row[5]), meta
+
+    def list_checkpoints(self, session_id: str, run_id: str | None = None, limit: int = 50) -> list[dict]:
+        with self.connect() as c:
+            if run_id:
+                rows = c.execute(
+                    "SELECT id, run_id, step, node, status, created FROM run_checkpoints "
+                    "WHERE session_id=? AND run_id=? ORDER BY id DESC LIMIT ?",
+                    (session_id, run_id, limit),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT id, run_id, step, node, status, created FROM run_checkpoints "
+                    "WHERE session_id=? ORDER BY id DESC LIMIT ?",
+                    (session_id, limit),
+                ).fetchall()
+        return [
+            {
+                "checkpoint_id": r[0],
+                "run_id": r[1],
+                "step": r[2],
+                "node": r[3],
+                "status": r[4],
+                "created": r[5],
+            }
+            for r in rows
+        ]
+
+    def get_idempotent_result(self, idempotency_key: str) -> dict | None:
+        with self.connect() as c:
+            row = c.execute(
+                "SELECT payload FROM tool_idempotency WHERE idempotency_key=?",
+                (idempotency_key,),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def put_idempotent_result(
+        self,
+        idempotency_key: str,
+        *,
+        session_id: str,
+        run_id: str,
+        tool_name: str,
+        payload: dict,
+    ) -> None:
+        with self.connect() as c:
+            c.execute(
+                "INSERT OR IGNORE INTO tool_idempotency(idempotency_key, session_id, run_id, tool_name, payload, created) "
+                "VALUES(?,?,?,?,?,?)",
+                (idempotency_key, session_id, run_id, tool_name, dumps(payload), time.time()),
+            )
+
+    def record_span(self, span: dict) -> None:
+        with self.connect() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO trace_spans("
+                "span_id, trace_id, parent_span_id, session_id, run_id, name, status, duration_ms, attributes, created"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    span["span_id"],
+                    span["trace_id"],
+                    span.get("parent_span_id"),
+                    span["session_id"],
+                    span["run_id"],
+                    span["name"],
+                    span.get("status", "ok"),
+                    float(span.get("duration_ms", 0.0)),
+                    dumps(span.get("attributes") or {}),
+                    float(span.get("created", time.time())),
+                ),
+            )
+
+    def list_spans(
+        self,
+        *,
+        session_id: str | None = None,
+        run_id: str | None = None,
+        limit: int = 200,
+    ) -> list[dict]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if session_id:
+            clauses.append("session_id=?")
+            params.append(session_id)
+        if run_id:
+            clauses.append("run_id=?")
+            params.append(run_id)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(limit)
+        with self.connect() as c:
+            rows = c.execute(
+                f"SELECT span_id, trace_id, parent_span_id, session_id, run_id, name, status, duration_ms, attributes, created "
+                f"FROM trace_spans {where} ORDER BY created ASC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        return [
+            {
+                "span_id": r[0],
+                "trace_id": r[1],
+                "parent_span_id": r[2],
+                "session_id": r[3],
+                "run_id": r[4],
+                "name": r[5],
+                "status": r[6],
+                "duration_ms": r[7],
+                "attributes": json.loads(r[8]),
+                "created": r[9],
+            }
+            for r in rows
+        ]

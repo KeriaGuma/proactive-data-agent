@@ -29,6 +29,8 @@ class WorkflowRuntime(Runtime):
         executor: str = "python",
         context_mode: str = "hybrid",
         on_event=None,
+        cancel_event=None,
+        trace_id: str | None = None,
     ):
         super().__init__(
             model,
@@ -39,6 +41,8 @@ class WorkflowRuntime(Runtime):
             context_mode=context_mode,
             ambiguity_gate=False,
             on_event=on_event,
+            cancel_event=cancel_event,
+            trace_id=trace_id,
         )
 
     def node(self, state: State) -> str:

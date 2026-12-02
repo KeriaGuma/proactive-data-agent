@@ -100,7 +100,10 @@ def bind_plan(state, proposed: OutputPlan | None) -> None:
             or (current.order_by and current.order_by != proposed.order_by)
             or (current.limit is not None and current.limit != proposed.limit)
         ):
-            raise ValueError("output_contract: 声明不能覆盖用户明确的列、排序或 Top N")
+            raise ValueError(
+                "output_contract: 声明不能覆盖用户明确的列、排序或 Top N。"
+                "若当前为中间步骤查询，请直接省略 output 参数（仅传 plan 或 sql）。"
+            )
     if state.workflow_data.get("output_locked"):
         raise ValueError("output_contract: 查询前的交付计划已锁定；请修复查询，不能事后更改交付要求")
     state.output_plan = proposed
@@ -115,17 +118,35 @@ def bind_requirements(state, proposed: OutputPlan | None) -> None:
     if current and requirement_signature(current) == requirement_signature(proposed):
         state.output_plan = requirements(current)
         return
-    if state.workflow_data.get("output_locked"):
-        raise ValueError("output_contract: 最终列、排序或 Top N 已锁定，不能通过来源映射修改要求")
+    # Allow completing missing order_by for a locked Top-N contract when columns & limit remain identical (prevents deadlock)
+    completing_missing_order = bool(
+        current
+        and current.limit is not None
+        and not current.order_by
+        and proposed.order_by
+        and [c.name for c in current.columns] == [c.name for c in proposed.columns]
+        and current.limit == proposed.limit
+    )
+    if state.workflow_data.get("output_locked") and not completing_missing_order:
+        raise ValueError(
+            "output_contract: 最终列、排序或 Top N 已锁定，不能通过来源映射修改要求。"
+            "若只需查询数据请省略 output 参数。"
+        )
     if current and state.output_origin == "explicit_user":
         if (
             [c.name for c in current.columns] != [c.name for c in proposed.columns]
             or (current.order_by and current.order_by != proposed.order_by)
             or (current.limit is not None and current.limit != proposed.limit)
         ):
-            raise ValueError("output_contract: 声明不能覆盖用户明确的列、排序或 Top N")
-    if not proposed.evidence.strip() or proposed.evidence not in state.question:
-        raise ValueError("output_contract: 新的交付要求必须引用当前用户原文")
+            raise ValueError(
+                "output_contract: 声明不能覆盖用户明确的列、排序或 Top N。"
+                "若当前为中间步骤查询，请直接省略 output 参数（仅传 plan 或 sql）。"
+            )
+    if not completing_missing_order and (not proposed.evidence.strip() or proposed.evidence not in state.question):
+        raise ValueError(
+            "output_contract: 新的交付要求必须引用当前用户原文。"
+            "请在 output.evidence 中原样摘录用户问题片段，或直接省略 output 参数使用系统已绑定的输出契约。"
+        )
     state.output_plan = requirements(proposed)
     state.output_origin = state.output_origin or "model_declared"
 
@@ -309,7 +330,10 @@ def deliver(plan: OutputPlan, item: dict, metrics, dimension_ids: dict[str, str]
     if potentially_cut and plan.order_by and scope.get("order", [])[: len(desired_order)] != desired_order:
         raise ValueError("output_contract: 来源已 LIMIT 且排序不同，禁止在不完整候选集上二次重排；请重查")
     if plan.limit and not plan.order_by:
-        raise ValueError("output_contract: Top N 交付必须声明明确排序")
+        raise ValueError(
+            "output_contract: Top N 交付必须声明明确排序。"
+            "请调用 execute_sql 并传入与已锁定列/limit 一致的 output（补充 order_by 排序列与方向）后再 finalize_analysis。"
+        )
 
     projected = [[row[i] for i in indexes] for row in original.rows]
     out_names = [c.name for c in plan.columns]

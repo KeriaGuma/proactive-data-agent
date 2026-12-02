@@ -34,9 +34,9 @@ def cosine_similarity(a: list[float], b: list[float]) -> float:
 
 
 class HTTPEmbedder:
-    """OpenAI-compatible /embeddings client for neural dense vector retrieval."""
+    """OpenAI-compatible /embeddings client with automatic batching (Alibaba Bailian / OpenAI compatible)."""
 
-    def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 20.0):
+    def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 30.0, batch_size: int = 10):
         if not api_key:
             raise ValueError("Missing embedding API key")
         self.url = base_url.rstrip("/")
@@ -44,11 +44,14 @@ class HTTPEmbedder:
         self.model = model
         self.model_id = f"http:{model}"
         self.timeout = timeout
+        self.batch_size = max(1, batch_size)
 
     @classmethod
     def from_env(cls) -> HTTPEmbedder | None:
-        key = os.getenv("CHATBI_EMBEDDING_API_KEY") or os.getenv("CHATBI_API_KEY")
+        key = os.getenv("CHATBI_EMBEDDING_API_KEY") or os.getenv("CHATBI_API_KEY") or os.getenv("DASHSCOPE_API_KEY")
         base = os.getenv("CHATBI_EMBEDDING_API_BASE") or os.getenv("CHATBI_API_BASE")
+        if not base and os.getenv("DASHSCOPE_API_KEY"):
+            base = "https://dashscope.aliyuncs.com/compatible-mode/v1"
         model = os.getenv("CHATBI_EMBEDDING_MODEL")
         if not (key and base and model):
             return None
@@ -57,16 +60,31 @@ class HTTPEmbedder:
     def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
+        vectors: list[list[float]] = []
         with httpx.Client(timeout=self.timeout, trust_env=False) as client:
-            resp = client.post(
-                f"{self.url}/embeddings",
-                headers={"Authorization": f"Bearer {self.key}"},
-                json={"model": self.model, "input": texts},
-            )
-            resp.raise_for_status()
-            data = resp.json()["data"]
-        ordered = sorted(data, key=lambda item: item["index"])
-        return [[float(v) for v in item["embedding"]] for item in ordered]
+            for start in range(0, len(texts), self.batch_size):
+                batch = [t[:2048] if t else " " for t in texts[start : start + self.batch_size]]
+                last_exc: Exception | None = None
+                for attempt in range(3):
+                    try:
+                        resp = client.post(
+                            f"{self.url}/embeddings",
+                            headers={"Authorization": f"Bearer {self.key}"},
+                            json={"model": self.model, "input": batch},
+                        )
+                        resp.raise_for_status()
+                        data = resp.json()["data"]
+                        ordered = sorted(data, key=lambda item: item["index"])
+                        vectors.extend([[float(v) for v in item["embedding"]] for item in ordered])
+                        last_exc = None
+                        break
+                    except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                        last_exc = exc
+                        if attempt < 2:
+                            time.sleep(0.8 * (attempt + 1))
+                if last_exc is not None:
+                    raise last_exc
+        return vectors
 
 
 def _subword_ngrams(text: str) -> list[str]:

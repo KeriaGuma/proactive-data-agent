@@ -511,11 +511,33 @@ class InvestigationTools:
 class InvestigationRuntime(Runtime):
     """Autonomous hypothesis-driven root-cause analyzer with dynamic prompt-token budget reservation."""
 
-    def __init__(self, model, base_tools: Tools, store, goal: AnalysisGoal, *, limits: Limits | None = None, on_event=None):
+    def __init__(
+        self,
+        model,
+        base_tools: Tools,
+        store,
+        goal: AnalysisGoal,
+        *,
+        limits: Limits | None = None,
+        on_event=None,
+        cancel_event=None,
+        trace_id: str | None = None,
+    ):
         self.goal = AnalysisGoal.model_validate(goal.model_dump() if isinstance(goal, AnalysisGoal) else goal)
         inv_tools = InvestigationTools(base_tools, self.goal)
         eff_limits = limits or (Limits(steps=6, tokens=12_000, seconds=30.0) if self.goal.resolved_mode == "query" else Limits())
-        super().__init__(model, inv_tools, store, limits=eff_limits, runner="agent", context_mode="hybrid", ambiguity_gate=False, on_event=on_event)
+        super().__init__(
+            model,
+            inv_tools,
+            store,
+            limits=eff_limits,
+            runner="agent",
+            context_mode="hybrid",
+            ambiguity_gate=False,
+            on_event=on_event,
+            cancel_event=cancel_event,
+            trace_id=trace_id,
+        )
 
     def system_prompt(self) -> str:
         return INVESTIGATION_PROMPT

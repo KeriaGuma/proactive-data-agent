@@ -41,3 +41,22 @@
 - **推理层静态前缀 KV 缓存（`cached_planned`）**：将去重紧凑化表结构、全局业务规则与固定工具 Schema 锁定在消息序列最前端，将问题相关的动态 Hybrid RAG 证据块后置，并在高步数（$\ge 6$ 步）时仅折叠中段历史保留静态头部。在 `dev` 全量 96 案例实测中，服务端 Prompt Cache 命中率达 **`94.4%–96.0%`**，将 `dev-clear` 准确率推升至 **`100.0%（48/48，p=0.031）`** 的同时使等效计费 Token 再降 **`58.1%–74.9%`**。
 - **执行层确定性 Memoization（`ExecutionCache`）**：早期实验显示让 LLM 主动传参复用历史结果的命中率为 `0%`。现将缓存下沉至工具执行层，按 `(normalized_plan_or_ast, semantic_hash, data_identity, tenant_scope)` 自动命中，数据文件或租户权限变化时自动失效。
 - **零模型技能重放（`skills.py`）**：将验证通过的问数或二阶归因路径抽取为参数化 Skill 蓝图，跨周/跨月复盘时 **0 次模型调用** 确定性重算，同时实时套用调用者本人的 AST RLS 与 Column RBAC 权限。
+
+---
+
+## 5. v0.5 生产级工程化升级：可靠性、生态标准化与不确定性边界
+
+1. **Per-Step Checkpoint、工具幂等、断连取消与可观测性（`storage.py` / `runtime.py` / `observability.py`）**：
+   - SQLite WAL 新增 `run_checkpoints`、`tool_idempotency` 与 `trace_spans` 表：每步推理与工具执行后原子落盘检查点，支持中断/崩溃/取消后的无损断点续传（`POST /api/v1/chat/resume`），查询类工具按 `(run_id, step, tool_name, args_hash)` 幂等防重跑。
+   - SSE 流监听客户端断连（`request.is_disconnected()`）实时触发 `cancel_event` 中止上游推理，并通过 `request_id` 幂等重放防止页面刷新重复计费；内置零依赖 OpenTelemetry 兼容 Span 追踪与 Prometheus 指标端点（`GET /api/v1/metrics`）。
+2. **版本化 `ModelCapabilityCatalog`、任务级三层路由与标准 MCP Server（`model_router.py` / `router.py` / `mcp_server.py`）**：
+   - 基于 `assets/semantics/model_catalog.yaml` 与 Pydantic **判别联合（Discriminated Union）** 在网络调用前本地拦截模型不兼容参数，并内置熔断器（`CircuitBreaker`）自动降级 Fallback。
+   - **任务级在线复杂度路由（严禁单轮中途切模型以保护 KV Cache 与防锚定污染）**：
+     - **Layer-1（0 Token 结构短路）**：对 `deep_investigation`、跨源融合及多 `1:N` 事实表风险直接升档强模型；
+     - **Layer-2（冷启动语义评分）**：采用轻量模型（如 `qwen-flash`）输出 1–5 级复杂度评分，配合 `CHATBI_ROUTER_THRESHOLD`（默认 `4`）实现零标注数据下的 Cost-Quality 动态分流；
+     - **Layer-3（整轮干净重跑兜底）**：若 `standard` 路径最终 `FAILED/EXHAUSTED`，清空污染上下文后用强模型从 Step 0 干净重跑。
+   - **生产规模化演进路线（预留，待线上真实日志积累后启用）**：针对离散 1–5 分易出现“量表压缩”（如 `medium/hard` 集中落入 4 分桶）的问题，后续积累足够线上成对日志（`plus_pass` vs `max_pass`）后，将基于既有稠密 Embedding（`text-embedding-v3`）训练输出连续概率 $p \in [0, 1]$ 的轻量逻辑回归 / RouteLLM 风格分类器（或微调 ONNX DeBERTa 部署至网关），将路由目标从“人工主观难度”切换为直接预测强弱模型胜率增益 $P(\text{strong赢且weak输} \mid q)$，实现毫秒级连续阈值调控。
+   - 提供标准 JSON-RPC 2.0 **MCP Server**（支持 `POST /api/v1/mcp` 与 stdio 传输），暴露 `query_semantic_metric`、`execute_readonly_sql`、`search_business_knowledge`、`run_proactive_scan` 四个工具及语义/本体资源，且**全链路继承 AST Chasm Trap 与多租户 RLS/RBAC 护栏**。
+3. **三态不确定性门控与百表级扩展性实证（`ambiguity.py` / `scripts/eval_schema_scaling.py`）**：
+   - 升级 `QuerySlotProfile` 评估器将用户请求明确划分为 `ready / ambiguous / out_of_domain` 三态：对超出数仓覆盖边界的域外概念（如毛利率、广告 ROI、库存周转等）在 **0 LLM Token** 下按 Grounding 原则直接拒答并推荐最相近可查指标。
+   - 在注入 200 张企业干扰表（总计 209 张表）的压测中，全量 Schema 提示词膨胀至 `18,224` Token，而 `Hybrid RAG + 外键图闭包` 恒定维持 **`935` Token（−94.9%）** 且表集合召回率（`75.0%`）与指标 Recall@4（`100.0%`）零衰减。

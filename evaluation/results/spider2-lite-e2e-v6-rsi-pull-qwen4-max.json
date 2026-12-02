@@ -1,0 +1,327 @@
+{
+  "benchmark": "Spider 2.0-Lite Local SQLite End-to-End EX",
+  "embedder": "http:text-embedding-v3",
+  "executable_tasks": 21,
+  "arms": [
+    {
+      "arm": "qwen4-max",
+      "mode": "rsi_pull+auto_profile+sanity+8steps",
+      "official_passed": 13,
+      "strict_passed": 9,
+      "total": 21,
+      "official_ex_accuracy": 0.619,
+      "strict_ex_accuracy": 0.4286,
+      "avg_steps": 4.86,
+      "avg_tokens": 17974.7,
+      "avg_latency_s": 12.43,
+      "est_cost_rmb": 0.99948,
+      "details": [
+        {
+          "id": "local003",
+          "db": "E_commerce",
+          "passed": false,
+          "strict_passed": false,
+          "reason": "row_count(20 vs 11)",
+          "steps": 7,
+          "tokens": 30010,
+          "latency_s": 18.85,
+          "est_cost_rmb": 0.0759,
+          "lookup_calls": [
+            "customers(customer_unique_id,customer_id)",
+            "order_items(order_id,price,freight_value)",
+            "orders(order_purchase_timestamp,order_status)"
+          ],
+          "predicted_sql": "WITH cust AS (\n  SELECT c.customer_unique_id,\n         COUNT(DISTINCT o.order_id) AS frequency,\n         MAX(o.order_purchase_timestamp) AS last_purchase,\n         SUM(oi.price + oi.freight_value) AS monetary\n  FROM orders o\n  JOIN customers c ON o.customer_id = c.customer_id\n  JOIN order_items oi ON o.order_id = oi.order_id\n  WHERE o.order_status = 'delivered'\n  GROUP BY c.customer_unique_id\n),\nref AS (SELECT MAX(order_purchase_timestamp) AS ref_ts FROM orders WHERE order_status='delivered'),\nmetrics AS (\n  SELECT cust.*, CAST(julianday(ref.ref_ts) - julianday(cust.last_purchase) AS INTEGER) AS recency_days\n  FROM cust CROSS JOIN ref\n),\nscored AS (\n  SELECT *,\n    NTILE(5) OVER (ORDER BY recency_days ASC) AS r_score,\n    NTILE(5) OVER (ORDER BY frequency DESC) AS f_score,\n    NTILE(5) OVER (ORDER BY monetary DESC) AS m_score\n  FROM metrics\n)\nSELECT r_score, f_score, m_score, COUNT(*) FROM scored GROUP BY 1,2,3 ORDER BY 1,2,3 LIMIT 20"
+        },
+        {
+          "id": "local004",
+          "db": "E_commerce",
+          "passed": true,
+          "strict_passed": true,
+          "reason": "matched_strict",
+          "steps": 4,
+          "tokens": 17154,
+          "latency_s": 15.11,
+          "est_cost_rmb": 0.0451,
+          "lookup_calls": [
+            "customers()",
+            "order_payments()"
+          ],
+          "predicted_sql": "WITH order_totals AS (\n    SELECT o.order_id, c.customer_unique_id, o.order_purchase_timestamp, SUM(p.payment_value) AS order_payment\n    FROM orders o\n    JOIN customers c ON o.customer_id = c.customer_id\n    JOIN order_payments p ON o.order_id = p.order_id\n    GROUP BY o.order_id, c.customer_unique_id, o.order_purchase_timestamp\n),\ncust_stats AS (\n    SELECT customer_unique_id,\n           COUNT(*) AS num_orders,\n           AVG(order_payment) AS avg_payment_per_order,\n           (julianday(MAX(order_purchase_timestamp)) - julianday(MIN(order_purchase_timestamp))) / 7.0 AS lifespan_weeks_raw\n    FROM order_totals\n    GROUP BY customer_unique_id\n)\nSELECT customer_unique_id, num_orders, avg_payment_per_order,\n       CASE WHEN lifespan_weeks_raw < 1 THEN 1.0 ELSE lifespan_weeks_raw END AS lifespan_weeks\nFROM cust_stats\nORDER BY avg_payment_per_order DESC\nLIMIT 3;"
+        },
+        {
+          "id": "local008",
+          "db": "Baseball",
+          "passed": false,
+          "strict_passed": false,
+          "reason": "row_count(3 vs 4)",
+          "steps": 3,
+          "tokens": 15613,
+          "latency_s": 12.14,
+          "est_cost_rmb": 0.0402,
+          "lookup_calls": [],
+          "predicted_sql": "WITH totals AS (SELECT p.name_given, SUM(b.g) AS games_played, SUM(b.r) AS runs, SUM(b.h) AS hits, SUM(b.hr) AS home_runs FROM batting b JOIN player p ON b.player_id = p.player_id GROUP BY p.player_id) SELECT * FROM totals WHERE games_played = (SELECT MAX(games_played) FROM totals) OR runs = (SELECT MAX(runs) FROM totals) OR hits = (SELECT MAX(hits) FROM totals) OR home_runs = (SELECT MAX(home_runs) FROM totals);"
+        },
+        {
+          "id": "local017",
+          "db": "California_Traffic_Collision",
+          "passed": false,
+          "strict_passed": false,
+          "reason": "values",
+          "steps": 5,
+          "tokens": 27230,
+          "latency_s": 18.36,
+          "est_cost_rmb": 0.07041,
+          "lookup_calls": [],
+          "predicted_sql": "WITH counts AS (SELECT strftime('%Y', collision_date) AS yr, pcf_violation_category AS cat, COUNT(*) AS cnt FROM collisions WHERE pcf_violation_category IS NOT NULL GROUP BY yr, cat), ranked AS (SELECT yr, cat, ROW_NUMBER() OVER (PARTITION BY yr ORDER BY cnt DESC) AS rn FROM counts), tops AS (SELECT yr, MAX(CASE WHEN rn=1 THEN cat END) AS top1, MAX(CASE WHEN rn=2 THEN cat END) AS top2 FROM ranked WHERE rn<=2 GROUP BY yr) SELECT CAST(yr AS INTEGER) AS year FROM tops GROUP BY top1, top2 HAVING COUNT(*) = 1"
+        },
+        {
+          "id": "local019",
+          "db": "WWE",
+          "passed": true,
+          "strict_passed": true,
+          "reason": "matched_strict",
+          "steps": 5,
+          "tokens": 11991,
+          "latency_s": 10.28,
+          "est_cost_rmb": 0.03327,
+          "lookup_calls": [
+            "Matches(duration,title_id,winner_id,loser_id)"
+          ],
+          "predicted_sql": "SELECT w1.name AS winner_name, w2.name AS loser_name\nFROM Matches m\nJOIN Belts b ON CAST(m.title_id AS INTEGER) = b.id\nJOIN Wrestlers w1 ON CAST(m.winner_id AS INTEGER) = w1.id\nJOIN Wrestlers w2 ON CAST(m.loser_id AS INTEGER) = w2.id\nWHERE b.name LIKE '%NXT%' AND m.title_change = 0 AND m.duration != '' AND m.duration IS NOT NULL\nORDER BY (CAST(SUBSTR(m.duration, 1, INSTR(m.duration, ':') - 1) AS INTEGER) * 60 + CAST(SUBSTR(m.duration, INSTR(m.duration, ':') + 1) AS INTEGER)) ASC\nLIMIT 1"
+        },
+        {
+          "id": "local022",
+          "db": "IPL",
+          "passed": true,
+          "strict_passed": true,
+          "reason": "matched_strict",
+          "steps": 6,
+          "tokens": 20264,
+          "latency_s": 14.35,
+          "est_cost_rmb": 0.05441,
+          "lookup_calls": [
+            "ball_by_ball()",
+            "batsman_scored()",
+            "player_match()"
+          ],
+          "predicted_sql": "WITH player_match_runs AS (\n    SELECT \n        b.match_id,\n        b.striker AS player_id,\n        SUM(bs.runs_scored) AS total_runs\n    FROM ball_by_ball b\n    JOIN batsman_scored bs \n        ON b.match_id = bs.match_id \n        AND b.over_id = bs.over_id \n        AND b.ball_id = bs.ball_id \n        AND b.innings_no = bs.innings_no\n    GROUP BY b.match_id, b.striker\n    HAVING SUM(bs.runs_scored) >= 100\n)\nSELECT DISTINCT p.player_name\nFROM player_match_runs pmr\nJOIN player_match pm \n    ON pmr.match_id = pm.match_id \n    AND pmr.player_id = pm.player_id\nJOIN match m \n    ON pmr.match_id = m.match_id\nJOIN player p \n    ON pmr.player_id = p.player_id\nWHERE pm.team_id != m.match_winner;"
+        },
+        {
+          "id": "local023",
+          "db": "IPL",
+          "passed": true,
+          "strict_passed": true,
+          "reason": "matched_strict",
+          "steps": 5,
+          "tokens": 15995,
+          "latency_s": 12.79,
+          "est_cost_rmb": 0.04284,
+          "lookup_calls": [
+            "batsman_scored()",
+            "ball_by_ball()",
+            "player_match()"
+          ],
+          "predicted_sql": "WITH season_matches AS (\n    SELECT match_id \n    FROM match \n    WHERE season_id = 5\n),\nplayer_runs AS (\n    SELECT b.striker AS player_id, SUM(bs.runs_scored) AS total_runs\n    FROM ball_by_ball b\n    JOIN batsman_scored bs ON b.match_id = bs.match_id AND b.over_id = bs.over_id AND b.ball_id = bs.ball_id AND b.innings_no = bs.innings_no\n    WHERE b.match_id IN (SELECT match_id FROM season_matches)\n    GROUP BY b.striker\n),\nplayer_matches AS (\n    SELECT player_id, COUNT(DISTINCT match_id) AS matches_played\n    FROM player_match\n    WHERE match_id IN (SELECT match_id FROM season_matches)\n    GROUP BY player_id\n)\nSELECT p.player_name, CAST(pr.total_runs AS REAL) / pm.matches_played AS batting_average\nFROM player_runs pr\nJOIN player_matches pm ON pr.player_id = pm.player_id\nJOIN player p ON pr.player_id = p.player_id\nORDER BY batting_average DESC\nLIMIT 5;"
+        },
+        {
+          "id": "local029",
+          "db": "Brazilian_E_Commerce",
+          "passed": false,
+          "strict_passed": false,
+          "reason": "values_or_col_subset(5 vs 3)",
+          "steps": 3,
+          "tokens": 10897,
+          "latency_s": 8.47,
+          "est_cost_rmb": 0.02995,
+          "lookup_calls": [
+            "olist_customers()"
+          ],
+          "predicted_sql": "WITH delivered_orders AS (\n    SELECT o.order_id, c.customer_unique_id, c.customer_city, c.customer_state\n    FROM olist_orders o\n    JOIN olist_customers c ON o.customer_id = c.customer_id\n    WHERE o.order_status = 'delivered'\n),\norder_payments AS (\n    SELECT order_id, SUM(payment_value) AS total_payment\n    FROM olist_order_payments\n    GROUP BY order_id\n),\ncustomer_stats AS (\n    SELECT \n        d.customer_unique_id,\n        COUNT(DISTINCT d.order_id) AS num_delivered_orders,\n        AVG(op.total_payment) AS avg_payment_value,\n        MAX(d.customer_city) AS city,\n        MAX(d.customer_state) AS state\n    FROM delivered_orders d\n    LEFT JOIN order_payments op ON d.order_id = op.order_id\n    GROUP BY d.customer_unique_id\n)\nSELECT customer_unique_id, num_delivered_orders, avg_payment_value, city, state\nFROM customer_stats\nORDER BY num_delivered_orders DESC\nLIMIT 3;"
+        },
+        {
+          "id": "local038",
+          "db": "Pagila",
+          "passed": true,
+          "strict_passed": true,
+          "reason": "matched_strict",
+          "steps": 4,
+          "tokens": 11390,
+          "latency_s": 10.61,
+          "est_cost_rmb": 0.03066,
+          "lookup_calls": [],
+          "predicted_sql": "SELECT a.first_name || ' ' || a.last_name AS full_name\nFROM film f\nJOIN language l ON f.language_id = l.language_id\nJOIN film_category fc ON f.film_id = fc.film_id\nJOIN category c ON fc.category_id = c.category_id\nJOIN film_actor fa ON f.film_id = fa.film_id\nJOIN actor a ON fa.actor_id = a.actor_id\nWHERE TRIM(l.name) = 'English'\n  AND c.name = 'Children'\n  AND f.rating IN ('G','PG')\n  AND f.length <= 120\n  AND CAST(f.release_year AS INTEGER) BETWEEN 2000 AND 2010\nGROUP BY a.actor_id\nORDER BY COUNT(*) DESC\nLIMIT 1"
+        },
+        {
+          "id": "local039",
+          "db": "Pagila",
+          "passed": true,
+          "strict_passed": false,
+          "reason": "matched_official_condition_cols",
+          "steps": 3,
+          "tokens": 10108,
+          "latency_s": 6.86,
+          "est_cost_rmb": 0.02696,
+          "lookup_calls": [
+            "rental()"
+          ],
+          "predicted_sql": "SELECT c.name AS category, SUM((julianday(r.return_date) - julianday(r.rental_date)) * 24) AS total_rental_hours FROM rental r JOIN inventory i ON r.inventory_id = i.inventory_id JOIN film_category fc ON i.film_id = fc.film_id JOIN category c ON fc.category_id = c.category_id JOIN customer cu ON r.customer_id = cu.customer_id JOIN address a ON cu.address_id = a.address_id JOIN city ci ON a.city_id = ci.city_id WHERE (ci.city LIKE 'A%' OR ci.city LIKE '%-%') AND r.return_date IS NOT NULL GROUP BY c.name ORDER BY total_rental_hours DESC LIMIT 1;"
+        },
+        {
+          "id": "local058",
+          "db": "education_business",
+          "passed": true,
+          "strict_passed": false,
+          "reason": "matched_official_condition_cols",
+          "steps": 2,
+          "tokens": 5486,
+          "latency_s": 6.73,
+          "est_cost_rmb": 0.01693,
+          "lookup_calls": [],
+          "predicted_sql": "WITH counts AS (\n  SELECT p.segment, s.fiscal_year, COUNT(DISTINCT s.product_code) AS cnt\n  FROM hardware_fact_sales_monthly s\n  JOIN hardware_dim_product p ON s.product_code = p.product_code\n  WHERE s.fiscal_year IN (2020, 2021)\n  GROUP BY p.segment, s.fiscal_year\n), pivoted AS (\n  SELECT segment,\n    SUM(CASE WHEN fiscal_year = 2020 THEN cnt ELSE 0 END) AS unique_products_2020,\n    SUM(CASE WHEN fiscal_year = 2021 THEN cnt ELSE 0 END) AS unique_products_2021\n  FROM counts\n  GROUP BY segment\n)\nSELECT segment, unique_products_2020, unique_products_2021,\n  ROUND((unique_products_2021 - unique_products_2020) * 100.0 / unique_products_2020, 2) AS pct_increase\nFROM pivoted\nORDER BY pct_increase DESC;"
+        },
+        {
+          "id": "local066",
+          "db": "modern_data",
+          "passed": false,
+          "strict_passed": false,
+          "reason": "values",
+          "steps": 8,
+          "tokens": 29070,
+          "latency_s": 22.29,
+          "est_cost_rmb": 0.08133,
+          "lookup_calls": [
+            "pizza_customer_orders()",
+            "pizza_runner_orders()"
+          ],
+          "predicted_sql": "WITH delivered AS (\n  SELECT c.order_id, c.pizza_id, c.exclusions, c.extras\n  FROM pizza_customer_orders c\n  JOIN pizza_runner_orders r ON c.order_id = r.order_id\n  WHERE r.cancellation IS NULL OR TRIM(r.cancellation)=''\n),\nbase AS (\n  WITH RECURSIVE split(pizza_id, topping_id, rest) AS (\n    SELECT pizza_id, CAST(TRIM(SUBSTR(toppings||',',1,INSTR(toppings||',',',')-1)) AS INTEGER), SUBSTR(toppings||',',INSTR(toppings||',',',')+1)\n    FROM pizza_recipes\n    UNION ALL\n    SELECT pizza_id, CAST(TRIM(SUBSTR(rest,1,INSTR(rest,',')-1)) AS INTEGER), SUBSTR(rest,INSTR(rest,',')+1)\n    FROM split WHERE rest<>''\n  )\n  SELECT d.order_id, d.pizza_id, s.topping_id, 1 AS qty\n  FROM delivered d JOIN split s ON d.pizza_id=s.pizza_id\n),\nexc AS (\n  WITH RECURSIVE esplit(order_id, pizza_id, topping_id, rest) AS (\n    SELECT order_id, pizza_id, CAST(TRIM(SUBSTR(exclusions||',',1,INSTR(exclusions||',',',')-1)) AS INTEGER), SUBSTR(exclusions||',',INSTR(exclusions||',',',')+1)\n    FROM delivered WHERE exclusions IS NOT NULL AND TRIM(exclusions)<>''\n    UNION ALL\n    SELECT order_id, pizza_id, CAST(TRIM(SUBSTR(rest,1,INSTR(rest,',')-1)) AS INTEGER), SUBSTR(rest,INSTR(rest,',')+1)\n    FROM esplit WHERE rest<>''\n  )\n  SELECT order_id, pizza_id, topping_id, -1 AS qty FROM esplit\n),\next AS (\n  WITH RECURSIVE xsplit(order_id, pizza_id, topping_id, rest) AS (\n    SELECT order_id, pizza_id, CAST(TRIM(SUBSTR(extras||',',1,INSTR(extras||',',',')-1)) AS INTEGER), SUBSTR(extras||',',INSTR(extras||',',',')+1)\n    FROM delivered WHERE extras IS NOT NULL AND TRIM(extras)<>''\n    UNION ALL\n    SELECT order_id, pizza_id, CAST(TRIM(SUBSTR(rest,1,INSTR(rest,',')-1)) AS INTEGER), SUBSTR(rest,INSTR(rest,',')+1)\n    FROM xsplit WHERE rest<>''\n  )\n  SELECT order_id, pizza_id, topping_id, 1 AS qty FROM xsplit\n),\nallq AS (\n  SELECT * FROM base UNION ALL SELECT * FROM exc UNION ALL SELECT * FROM ext\n)\nSELECT t.topping_name, SUM(a.qty) AS quantity\nFROM allq a JOIN pizza_toppings t ON a.topping_id=t.topping_id\nGROUP BY t.topping_name\nORDER BY quantity DESC;"
+        },
+        {
+          "id": "local065",
+          "db": "modern_data",
+          "passed": true,
+          "strict_passed": true,
+          "reason": "matched_strict",
+          "steps": 6,
+          "tokens": 20095,
+          "latency_s": 10.95,
+          "est_cost_rmb": 0.05144,
+          "lookup_calls": [
+            "pizza_customer_orders(extras,pizza_id,order_id)"
+          ],
+          "predicted_sql": "SELECT SUM(\n  CASE WHEN c.pizza_id = 1 THEN 12 ELSE 10 END\n  + CASE WHEN c.extras IS NULL OR TRIM(c.extras) = '' THEN 0\n         ELSE LENGTH(c.extras) - LENGTH(REPLACE(c.extras, ',', '')) + 1 END\n) AS total_income\nFROM pizza_customer_orders c\nJOIN pizza_runner_orders r ON c.order_id = r.order_id\nWHERE r.cancellation IS NULL OR TRIM(r.cancellation) = '';"
+        },
+        {
+          "id": "local075",
+          "db": "bank_sales_trading",
+          "passed": true,
+          "strict_passed": false,
+          "reason": "matched_official_condition_cols",
+          "steps": 8,
+          "tokens": 26440,
+          "latency_s": 21.29,
+          "est_cost_rmb": 0.07072,
+          "lookup_calls": [
+            "shopping_cart_events()"
+          ],
+          "predicted_sql": "WITH product_events AS (\n    SELECT h.product_id, h.page_name, e.visit_id, e.event_type\n    FROM shopping_cart_events e\n    JOIN shopping_cart_page_hierarchy h ON e.page_id = h.page_id\n    WHERE e.page_id NOT IN (1, 2, 12, 13)\n),\npurchased_visits AS (\n    SELECT DISTINCT visit_id\n    FROM shopping_cart_events\n    WHERE page_id = 13 AND event_type = 3\n)\nSELECT pe.product_id,\n       pe.page_name AS product_name,\n       SUM(CASE WHEN pe.event_type = 1 THEN 1 ELSE 0 END) AS views,\n       SUM(CASE WHEN pe.event_type = 2 THEN 1 ELSE 0 END) AS cart_adds,\n       SUM(CASE WHEN pe.event_type = 2 AND pv.visit_id IS NULL THEN 1 ELSE 0 END) AS abandoned,\n       SUM(CASE WHEN pe.event_type = 2 AND pv.visit_id IS NOT NULL THEN 1 ELSE 0 END) AS purchases\nFROM product_events pe\nLEFT JOIN purchased_visits pv ON pe.visit_id = pv.visit_id\nGROUP BY pe.product_id, pe.page_name\nORDER BY pe.product_id;"
+        },
+        {
+          "id": "local078",
+          "db": "bank_sales_trading",
+          "passed": true,
+          "strict_passed": true,
+          "reason": "matched_strict",
+          "steps": 7,
+          "tokens": 28274,
+          "latency_s": 16.1,
+          "est_cost_rmb": 0.07422,
+          "lookup_calls": [],
+          "predicted_sql": "WITH max_comp AS (\n  SELECT interest_id, MAX(composition) AS max_composition\n  FROM interest_metrics\n  WHERE interest_id IS NOT NULL AND month_year IS NOT NULL\n  GROUP BY interest_id\n),\nranked AS (\n  SELECT interest_id, max_composition,\n         ROW_NUMBER() OVER (ORDER BY max_composition DESC, interest_id) AS rn_top,\n         ROW_NUMBER() OVER (ORDER BY max_composition ASC, interest_id) AS rn_bottom\n  FROM max_comp\n)\nSELECT im.month_year, m.interest_name, im.composition\nFROM ranked r\nJOIN interest_metrics im ON im.interest_id = r.interest_id AND im.composition = r.max_composition\nJOIN interest_map m ON m.id = im.interest_id\nWHERE r.rn_top <= 10 OR r.rn_bottom <= 10\nORDER BY im.composition DESC;"
+        },
+        {
+          "id": "local131",
+          "db": "EntertainmentAgency",
+          "passed": false,
+          "strict_passed": false,
+          "reason": "row_count(25 vs 20)",
+          "steps": 2,
+          "tokens": 6622,
+          "latency_s": 4.01,
+          "est_cost_rmb": 0.01783,
+          "lookup_calls": [],
+          "predicted_sql": "SELECT s.StyleName, SUM(CASE WHEN p.PreferenceSeq = 1 THEN 1 ELSE 0 END) AS FirstPreferenceCount, SUM(CASE WHEN p.PreferenceSeq = 2 THEN 1 ELSE 0 END) AS SecondPreferenceCount, SUM(CASE WHEN p.PreferenceSeq = 3 THEN 1 ELSE 0 END) AS ThirdPreferenceCount FROM Musical_Styles s LEFT JOIN Musical_Preferences p ON s.StyleID = p.StyleID GROUP BY s.StyleID, s.StyleName ORDER BY s.StyleName;"
+        },
+        {
+          "id": "local163",
+          "db": "education_business",
+          "passed": true,
+          "strict_passed": true,
+          "reason": "matched_strict",
+          "steps": 3,
+          "tokens": 11783,
+          "latency_s": 6.02,
+          "est_cost_rmb": 0.03081,
+          "lookup_calls": [],
+          "predicted_sql": "WITH avg_sal AS (SELECT FacRank, AVG(FacSalary) AS avg_salary FROM university_faculty GROUP BY FacRank), diff AS (SELECT f.FacRank, f.FacFirstName, f.FacLastName, f.FacSalary, ABS(f.FacSalary - a.avg_salary) AS d FROM university_faculty f JOIN avg_sal a ON f.FacRank = a.FacRank) SELECT FacRank, FacFirstName, FacLastName, FacSalary FROM diff WHERE d = (SELECT MIN(d2.d) FROM diff d2 WHERE d2.FacRank = diff.FacRank);"
+        },
+        {
+          "id": "local210",
+          "db": "delivery_center",
+          "passed": true,
+          "strict_passed": true,
+          "reason": "matched_strict",
+          "steps": 3,
+          "tokens": 9784,
+          "latency_s": 7.64,
+          "est_cost_rmb": 0.02702,
+          "lookup_calls": [
+            "orders(order_status,order_created_month,order_moment_finished)"
+          ],
+          "predicted_sql": "WITH monthly AS (\n  SELECT s.hub_id, o.order_created_month AS m, COUNT(*) AS cnt\n  FROM orders o JOIN stores s ON o.store_id = s.store_id\n  WHERE o.order_status = 'FINISHED' AND o.order_created_year = 2021 AND o.order_created_month IN (2,3)\n  GROUP BY s.hub_id, o.order_created_month\n), piv AS (\n  SELECT hub_id,\n    SUM(CASE WHEN m=2 THEN cnt ELSE 0 END) AS feb,\n    SUM(CASE WHEN m=3 THEN cnt ELSE 0 END) AS mar\n  FROM monthly GROUP BY hub_id\n)\nSELECT h.hub_name\nFROM piv p JOIN hubs h ON h.hub_id = p.hub_id\nWHERE p.feb > 0 AND p.mar > 1.2 * p.feb;"
+        },
+        {
+          "id": "local219",
+          "db": "EU_soccer",
+          "passed": true,
+          "strict_passed": false,
+          "reason": "matched_official_condition_cols",
+          "steps": 2,
+          "tokens": 15865,
+          "latency_s": 7.7,
+          "est_cost_rmb": 0.0415,
+          "lookup_calls": [],
+          "predicted_sql": "WITH teams AS (\n  SELECT league, home_team AS team FROM match_view\n  UNION\n  SELECT league, away_team FROM match_view\n), wins AS (\n  SELECT league, home_team AS team, COUNT(*) AS w\n  FROM match_view WHERE home_team_goal > away_team_goal GROUP BY league, home_team\n  UNION ALL\n  SELECT league, away_team, COUNT(*)\n  FROM match_view WHERE away_team_goal > home_team_goal GROUP BY league, away_team\n), totals AS (\n  SELECT t.league, t.team, COALESCE(SUM(w.w),0) AS total_wins\n  FROM teams t LEFT JOIN wins w ON t.league=w.league AND t.team=w.team\n  GROUP BY t.league, t.team\n), ranked AS (\n  SELECT *, ROW_NUMBER() OVER (PARTITION BY league ORDER BY total_wins, team) AS rn\n  FROM totals\n)\nSELECT league, team, total_wins FROM ranked WHERE rn=1;"
+        },
+        {
+          "id": "local301",
+          "db": "bank_sales_trading",
+          "passed": false,
+          "strict_passed": false,
+          "reason": "values_or_col_subset(2 vs 5)",
+          "steps": 8,
+          "tokens": 29148,
+          "latency_s": 14.53,
+          "est_cost_rmb": 0.0753,
+          "lookup_calls": [],
+          "predicted_sql": "WITH weekly_totals AS (\n    SELECT calendar_year, week_date, SUM(sales) AS total_sales\n    FROM cleaned_weekly_sales\n    WHERE calendar_year IN (2018, 2019, 2020)\n    GROUP BY calendar_year, week_date\n),\nperiods AS (\n    SELECT \n        calendar_year,\n        CASE \n            WHEN week_date >= date(calendar_year || '-06-15', '-28 days') AND week_date < calendar_year || '-06-15' THEN 'before'\n            WHEN week_date >= calendar_year || '-06-15' AND week_date < date(calendar_year || '-06-15', '+28 days') THEN 'after'\n        END AS period,\n        total_sales\n    FROM weekly_totals\n    WHERE week_date >= date(calendar_year || '-06-15', '-28 days') \n      AND week_date < date(calendar_year || '-06-15', '+28 days')\n),\naggregated AS (\n    SELECT \n        calendar_year,\n        SUM(CASE WHEN period = 'before' THEN total_sales ELSE 0 END) AS sales_before,\n        SUM(CASE WHEN period = 'after' THEN total_sales ELSE 0 END) AS sales_after\n    FROM periods\n    GROUP BY calendar_year\n)\nSELECT \n    calendar_year,\n    ROUND(100.0 * (sales_after - sales_before) / sales_before, 2) AS percentage_change\nFROM aggregated\nORDER BY calendar_year;"
+        },
+        {
+          "id": "local309",
+          "db": "f1",
+          "passed": false,
+          "strict_passed": false,
+          "reason": "row_count(66 vs 75)",
+          "steps": 8,
+          "tokens": 24249,
+          "latency_s": 15.86,
+          "est_cost_rmb": 0.06268,
+          "lookup_calls": [
+            "driver_standings()"
+          ],
+          "predicted_sql": "WITH last_race AS (SELECT year, MAX(race_id) AS race_id FROM races GROUP BY year),\nd AS (SELECT lr.year, de.full_name AS driver, ds.points FROM last_race lr JOIN driver_standings ds ON ds.race_id=lr.race_id JOIN drivers_ext de ON de.driver_id=ds.driver_id WHERE ds.position=1),\nc AS (SELECT lr.year, co.name AS constructor, cs.points FROM last_race lr JOIN constructor_standings cs ON cs.race_id=lr.race_id JOIN constructors co ON co.constructor_id=cs.constructor_id WHERE cs.position=1)\nSELECT d.year, d.driver, c.constructor FROM d JOIN c ON d.year=c.year ORDER BY d.year;"
+        }
+      ]
+    }
+  ]
+}

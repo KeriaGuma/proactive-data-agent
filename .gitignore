@@ -17,3 +17,4 @@ var/
 *.sqlite-shm
 *.tar.gz
 *.zip
+.DS_Store

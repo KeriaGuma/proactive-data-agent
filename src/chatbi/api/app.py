@@ -23,6 +23,8 @@ from chatbi.engine.database import Database, SQLRejected, readonly_sql
 from chatbi.engine.storage import Store, dumps
 from chatbi.guardrails.semantics import ASSETS_ROOT, Catalog
 from chatbi.models import HTTPModel, Model
+from chatbi.mcp_server import ChatBIMCPServer
+from chatbi.observability import METRICS
 from chatbi.notifications.base import NotificationHub
 from chatbi.notifications.feishu import FeishuNotifier, build_feishu_briefing_card
 from chatbi.notifications.feishu_bot import FeishuBotService, FeishuThreadAskRequest, RateLimitExceeded
@@ -40,7 +42,7 @@ from chatbi.proactive.briefing import (
 from chatbi.proactive.scheduler import ProactiveScheduler
 from chatbi.proactive.sentinel import ProactiveSentinel
 
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.5.0"
 STATIC_DIR = Path(__file__).resolve().parents[1] / "static"
 SESSION_COOKIE = "chatbi_session"
 WORKBENCH_CSP = (
@@ -71,6 +73,11 @@ class ChatStreamRequest(Strict):
     goal: AnalysisGoal | None = None
     clarification_id: str | None = None
     request_id: str | None = None
+
+
+class ChatResumeRequest(Strict):
+    session_id: str = Field(min_length=1, max_length=100)
+    run_id: str | None = None
 
 
 class CompiledPlanRequest(Strict):
@@ -129,6 +136,23 @@ def _enterprise_model_from_env() -> Model:
             "Enterprise LLM credentials not configured (set ENTERPRISE_LLM_API_KEY for server mode, or use deterministic /api/v1/query/plan)."
         )
     return HTTPModel(base_url=base, key=key, model=name)
+
+
+def _optional_tier_model_from_env(primary_env: str, fallback_env: str, *, allow_thinking: bool = False) -> Model | None:
+    """Resolve optional strong/classifier tier models for task-level routing when using default enterprise credentials."""
+    key = os.getenv("ENTERPRISE_LLM_API_KEY", "")
+    base = os.getenv("ENTERPRISE_LLM_API_BASE", "https://api.openai.com/v1")
+    model_name = (os.getenv(primary_env) or os.getenv(fallback_env) or "").strip()
+    if not (key and model_name):
+        return None
+    thinking_on = allow_thinking and os.getenv("CHATBI_STRONG_THINKING", "0") == "1"
+    return HTTPModel(
+        base_url=base,
+        key=key,
+        model=model_name,
+        enable_thinking=thinking_on,
+        thinking_budget=2048 if thinking_on else None,
+    )
 
 
 def create_app(
@@ -354,14 +378,44 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"session_id": req.session_id, "principal": principal.username, **obs}
 
+    @app.get("/api/v1/metrics")
+    def prometheus_metrics():
+        return Response(content=METRICS.render_prometheus(), media_type="text/plain; version=0.0.4; charset=utf-8")
+
+    @app.post("/api/v1/mcp")
+    async def mcp_endpoint(
+        request: Request,
+        principal: Principal = Depends(current_principal),
+    ):
+        payload = await request.json()
+        db = Database(
+            db_loc,
+            tenant_scope=principal.scope,
+            rls_policies=cat.rls_policies,
+            restricted_columns=cat.restricted_columns,
+        )
+        server = ChatBIMCPServer(
+            db=db,
+            catalog=cat,
+            store=store,
+            retriever=retriever,
+            ontology=ont,
+            knowledge_dir=k_dir,
+        )
+        resp = server.handle_jsonrpc(payload)
+        return resp or {"jsonrpc": "2.0", "result": None}
+
     @app.post("/api/v1/chat/stream")
     async def chat_stream(
         req: ChatStreamRequest,
+        request: Request,
         principal: Principal = Depends(current_principal),
     ):
         sid = scoped_session_id(principal.username, req.session_id)
+        trace_id = request.headers.get("x-trace-id") or uid("trace")
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[StreamEvent | None] = asyncio.Queue()
+        cancel_event = threading.Event()
 
         def push_event(ev: StreamEvent) -> None:
             public_ev = ev.model_copy(update={"session_id": req.session_id})
@@ -369,11 +423,53 @@ def create_app(
 
         def worker() -> None:
             try:
+                existing = store.load(sid)
+                if req.request_id and existing and req.request_id in existing.processed_requests:
+                    if existing.final:
+                        push_event(
+                            StreamEvent(
+                                event="completed",
+                                session_id=req.session_id,
+                                run_id=existing.run_id,
+                                data={**existing.final, "idempotent_replay": True},
+                            )
+                        )
+                    elif existing.pending:
+                        push_event(
+                            StreamEvent(
+                                event="awaiting_user",
+                                session_id=req.session_id,
+                                run_id=existing.run_id,
+                                data={**existing.pending, "idempotent_replay": True},
+                            )
+                        )
+                    return
+
                 model = llm_factory()
+                use_env_tiers = model_factory is None
+                strong_model = (
+                    _optional_tier_model_from_env("ENTERPRISE_STRONG_MODEL", "CHATBI_STRONG_MODEL", allow_thinking=True)
+                    if use_env_tiers
+                    else None
+                )
+                classifier_model = (
+                    _optional_tier_model_from_env("ENTERPRISE_FAST_MODEL", "CHATBI_FAST_MODEL")
+                    if use_env_tiers
+                    else None
+                )
                 db = Database(db_loc, tenant_scope=principal.scope, rls_policies=cat.rls_policies, restricted_columns=cat.restricted_columns)
                 exec_policy = os.getenv("CHATBI_EXECUTION_POLICY", "cached_planned")
                 tools = Tools(db, cat, store, knowledge_dir=k_dir, retriever=retriever, policy=exec_policy, on_event=push_event)
-                orchestrator = AdaptiveOrchestrator(model, tools, store, on_event=push_event)
+                orchestrator = AdaptiveOrchestrator(
+                    model,
+                    tools,
+                    store,
+                    strong_model=strong_model,
+                    classifier_model=classifier_model,
+                    on_event=push_event,
+                    cancel_event=cancel_event,
+                    trace_id=trace_id,
+                )
                 orchestrator.handle(
                     sid,
                     req.message,
@@ -396,17 +492,125 @@ def create_app(
         threading.Thread(target=worker, daemon=True).start()
 
         async def event_generator():
-            while True:
-                item = await queue.get()
-                if item is None:
-                    break
-                yield f"event: {item.event}\ndata: {dumps(item.model_dump(mode='json'))}\n\n"
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        cancel_event.set()
+                        break
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=0.25)
+                    except asyncio.TimeoutError:
+                        continue
+                    if item is None:
+                        break
+                    yield f"event: {item.event}\ndata: {dumps(item.model_dump(mode='json'))}\n\n"
+            finally:
+                cancel_event.set()
 
         return StreamingResponse(
             event_generator(),
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-Trace-Id": trace_id},
         )
+
+    @app.post("/api/v1/chat/resume")
+    async def chat_resume(
+        req: ChatResumeRequest,
+        request: Request,
+        principal: Principal = Depends(current_principal),
+    ):
+        sid = scoped_session_id(principal.username, req.session_id)
+        trace_id = request.headers.get("x-trace-id") or uid("trace")
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[StreamEvent | None] = asyncio.Queue()
+        cancel_event = threading.Event()
+
+        def push_event(ev: StreamEvent) -> None:
+            public_ev = ev.model_copy(update={"session_id": req.session_id})
+            loop.call_soon_threadsafe(queue.put_nowait, public_ev)
+
+        def worker() -> None:
+            try:
+                model = llm_factory()
+                use_env_tiers = model_factory is None
+                strong_model = (
+                    _optional_tier_model_from_env("ENTERPRISE_STRONG_MODEL", "CHATBI_STRONG_MODEL", allow_thinking=True)
+                    if use_env_tiers
+                    else None
+                )
+                classifier_model = (
+                    _optional_tier_model_from_env("ENTERPRISE_FAST_MODEL", "CHATBI_FAST_MODEL")
+                    if use_env_tiers
+                    else None
+                )
+                db = Database(db_loc, tenant_scope=principal.scope, rls_policies=cat.rls_policies, restricted_columns=cat.restricted_columns)
+                exec_policy = os.getenv("CHATBI_EXECUTION_POLICY", "cached_planned")
+                tools = Tools(db, cat, store, knowledge_dir=k_dir, retriever=retriever, policy=exec_policy, on_event=push_event)
+                orchestrator = AdaptiveOrchestrator(
+                    model,
+                    tools,
+                    store,
+                    strong_model=strong_model,
+                    classifier_model=classifier_model,
+                    on_event=push_event,
+                    cancel_event=cancel_event,
+                    trace_id=trace_id,
+                )
+                orchestrator.resume(sid, run_id=req.run_id)
+            except Exception as exc:
+                err_ev = StreamEvent(
+                    event="error",
+                    session_id=req.session_id,
+                    run_id=req.run_id or uid("run"),
+                    data={"error": f"{type(exc).__name__}: {str(exc)[:500]}"},
+                )
+                loop.call_soon_threadsafe(queue.put_nowait, err_ev)
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, None)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+        async def event_generator():
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        cancel_event.set()
+                        break
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=0.25)
+                    except asyncio.TimeoutError:
+                        continue
+                    if item is None:
+                        break
+                    yield f"event: {item.event}\ndata: {dumps(item.model_dump(mode='json'))}\n\n"
+            finally:
+                cancel_event.set()
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-Trace-Id": trace_id},
+        )
+
+    @app.get("/api/v1/sessions/{session_id}/checkpoints")
+    def list_session_checkpoints(
+        session_id: str,
+        run_id: str | None = None,
+        limit: int = 50,
+        principal: Principal = Depends(current_principal),
+    ):
+        sid = scoped_session_id(principal.username, session_id)
+        return {"session_id": session_id, "checkpoints": store.list_checkpoints(sid, run_id=run_id, limit=limit)}
+
+    @app.get("/api/v1/sessions/{session_id}/traces")
+    def list_session_traces(
+        session_id: str,
+        run_id: str | None = None,
+        limit: int = 200,
+        principal: Principal = Depends(current_principal),
+    ):
+        sid = scoped_session_id(principal.username, session_id)
+        return {"session_id": session_id, "spans": store.list_spans(session_id=sid, run_id=run_id, limit=limit)}
 
     @app.get("/api/v1/sessions/{session_id}/artifacts/{artifact_id}")
     def get_artifact(

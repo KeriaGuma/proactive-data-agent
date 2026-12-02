@@ -1,0 +1,118 @@
+version: "2026.1"
+models:
+  - id: "deepseek-chat"
+    provider: "deepseek"
+    tier: "fast"
+    context_window: 64000
+    max_output_tokens: 8192
+    supports_tools: true
+    supports_required_tool_choice: true
+    supports_prompt_cache: true
+    input_cost_per_1m: 0.27
+    output_cost_per_1m: 1.10
+    avg_latency_ms: 900
+    default_disable_thinking: true
+
+  - id: "deepseek-reasoner"
+    provider: "deepseek"
+    tier: "strong"
+    context_window: 64000
+    max_output_tokens: 8192
+    supports_tools: true
+    supports_required_tool_choice: false
+    supports_prompt_cache: true
+    input_cost_per_1m: 0.55
+    output_cost_per_1m: 2.19
+    avg_latency_ms: 2800
+    default_disable_thinking: false
+
+  - id: "qwen-flash"
+    provider: "qwen"
+    tier: "fast"
+    context_window: 131072
+    max_output_tokens: 8192
+    supports_tools: true
+    supports_required_tool_choice: true
+    supports_prompt_cache: true
+    input_cost_per_1m: 0.02
+    output_cost_per_1m: 0.20
+    avg_latency_ms: 350
+    default_disable_thinking: true
+
+  - id: "qwen-turbo"
+    provider: "qwen"
+    tier: "fast"
+    context_window: 131072
+    max_output_tokens: 8192
+    supports_tools: true
+    supports_required_tool_choice: true
+    supports_prompt_cache: true
+    input_cost_per_1m: 0.04
+    output_cost_per_1m: 0.08
+    avg_latency_ms: 550
+    default_disable_thinking: true
+
+  - id: "qwen-plus"
+    provider: "qwen"
+    tier: "fast"
+    context_window: 131072
+    max_output_tokens: 8192
+    supports_tools: true
+    supports_required_tool_choice: true
+    supports_prompt_cache: true
+    input_cost_per_1m: 0.40
+    output_cost_per_1m: 1.20
+    avg_latency_ms: 1100
+    default_disable_thinking: true
+
+  - id: "qwen-max"
+    provider: "qwen"
+    tier: "strong"
+    context_window: 131072
+    max_output_tokens: 8192
+    supports_tools: true
+    supports_required_tool_choice: true
+    supports_prompt_cache: true
+    input_cost_per_1m: 1.60
+    output_cost_per_1m: 6.40
+    avg_latency_ms: 2100
+    default_disable_thinking: false
+
+  - id: "qwen4-max"
+    provider: "qwen"
+    tier: "strong"
+    context_window: 1000000
+    max_output_tokens: 16384
+    supports_tools: true
+    supports_required_tool_choice: true
+    supports_prompt_cache: true
+    input_cost_per_1m: 2.40
+    output_cost_per_1m: 9.60
+    avg_latency_ms: 1500
+    default_disable_thinking: false
+
+  - id: "gpt-4o-mini"
+    provider: "openai"
+    tier: "fast"
+    context_window: 128000
+    max_output_tokens: 16384
+    supports_tools: true
+    supports_required_tool_choice: true
+    supports_prompt_cache: true
+    input_cost_per_1m: 0.15
+    output_cost_per_1m: 0.60
+    avg_latency_ms: 850
+    default_disable_thinking: false
+
+  - id: "gpt-4o"
+    provider: "openai"
+    tier: "strong"
+    context_window: 128000
+    max_output_tokens: 16384
+    supports_tools: true
+    supports_required_tool_choice: true
+    supports_prompt_cache: true
+    input_cost_per_1m: 2.50
+    output_cost_per_1m: 10.00
+    avg_latency_ms: 1900
+    default_disable_thinking: false

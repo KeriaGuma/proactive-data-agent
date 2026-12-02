@@ -1,0 +1,451 @@
+{
+  "benchmark": "Spider 2.0-Lite Local SQLite End-to-End EX",
+  "embedder": "http:text-embedding-v3",
+  "executable_tasks": 21,
+  "arms": [
+    {
+      "arm": "qwen-plus",
+      "passed": 2,
+      "total": 21,
+      "ex_accuracy": 0.0952,
+      "avg_steps": 4.81,
+      "avg_tokens": 7448.0,
+      "avg_latency_s": 7.34,
+      "est_cost_rmb": 0.13119,
+      "details": [
+        {
+          "id": "local003",
+          "db": "E_commerce",
+          "passed": false,
+          "reason": "row_count(5 vs 11)",
+          "steps": 5,
+          "tokens": 8953,
+          "latency_s": 5.59,
+          "est_cost_rmb": 0.00735
+        },
+        {
+          "id": "local004",
+          "db": "E_commerce",
+          "passed": false,
+          "reason": "col_count(5 vs 4)",
+          "steps": 5,
+          "tokens": 10550,
+          "latency_s": 8.32,
+          "est_cost_rmb": 0.00877
+        },
+        {
+          "id": "local008",
+          "db": "Baseball",
+          "passed": false,
+          "reason": "row_count(1 vs 4)",
+          "steps": 5,
+          "tokens": 10777,
+          "latency_s": 5.49,
+          "est_cost_rmb": 0.00883
+        },
+        {
+          "id": "local017",
+          "db": "California_Traffic_Collision",
+          "passed": false,
+          "reason": "row_count(3 vs 1)",
+          "steps": 5,
+          "tokens": 7753,
+          "latency_s": 10.48,
+          "est_cost_rmb": 0.00662
+        },
+        {
+          "id": "local019",
+          "db": "WWE",
+          "passed": true,
+          "reason": "matched",
+          "steps": 5,
+          "tokens": 5275,
+          "latency_s": 8.41,
+          "est_cost_rmb": 0.00456
+        },
+        {
+          "id": "local022",
+          "db": "IPL",
+          "passed": false,
+          "reason": "row_count(5 vs 7)",
+          "steps": 5,
+          "tokens": 6570,
+          "latency_s": 4.65,
+          "est_cost_rmb": 0.00541
+        },
+        {
+          "id": "local023",
+          "db": "IPL",
+          "passed": false,
+          "reason": "col_count(3 vs 2)",
+          "steps": 5,
+          "tokens": 7102,
+          "latency_s": 9.49,
+          "est_cost_rmb": 0.00609
+        },
+        {
+          "id": "local029",
+          "db": "Brazilian_E_Commerce",
+          "passed": false,
+          "reason": "col_count(4 vs 3)",
+          "steps": 2,
+          "tokens": 2221,
+          "latency_s": 7.85,
+          "est_cost_rmb": 0.00211
+        },
+        {
+          "id": "local038",
+          "db": "Pagila",
+          "passed": false,
+          "reason": "row_count(5 vs 1)",
+          "steps": 5,
+          "tokens": 6420,
+          "latency_s": 4.5,
+          "est_cost_rmb": 0.00529
+        },
+        {
+          "id": "local039",
+          "db": "Pagila",
+          "passed": false,
+          "reason": "row_count(5 vs 1)",
+          "steps": 5,
+          "tokens": 6417,
+          "latency_s": 4.81,
+          "est_cost_rmb": 0.00529
+        },
+        {
+          "id": "local058",
+          "db": "education_business",
+          "passed": false,
+          "reason": "col_count(3 vs 2)",
+          "steps": 5,
+          "tokens": 5019,
+          "latency_s": 13.57,
+          "est_cost_rmb": 0.00458
+        },
+        {
+          "id": "local066",
+          "db": "modern_data",
+          "passed": false,
+          "reason": "row_count(5 vs 12)",
+          "steps": 5,
+          "tokens": 5105,
+          "latency_s": 4.83,
+          "est_cost_rmb": 0.00425
+        },
+        {
+          "id": "local065",
+          "db": "modern_data",
+          "passed": false,
+          "reason": "row_count(5 vs 1)",
+          "steps": 5,
+          "tokens": 6129,
+          "latency_s": 4.75,
+          "est_cost_rmb": 0.00507
+        },
+        {
+          "id": "local075",
+          "db": "bank_sales_trading",
+          "passed": false,
+          "reason": "row_count(10 vs 9)",
+          "steps": 5,
+          "tokens": 5857,
+          "latency_s": 6.68,
+          "est_cost_rmb": 0.00495
+        },
+        {
+          "id": "local078",
+          "db": "bank_sales_trading",
+          "passed": false,
+          "reason": "row_count(10 vs 20)",
+          "steps": 5,
+          "tokens": 7276,
+          "latency_s": 7.57,
+          "est_cost_rmb": 0.00612
+        },
+        {
+          "id": "local131",
+          "db": "EntertainmentAgency",
+          "passed": true,
+          "reason": "matched",
+          "steps": 5,
+          "tokens": 5482,
+          "latency_s": 7.96,
+          "est_cost_rmb": 0.00471
+        },
+        {
+          "id": "local163",
+          "db": "education_business",
+          "passed": false,
+          "reason": "row_count(8 vs 4)",
+          "steps": 4,
+          "tokens": 4288,
+          "latency_s": 8.65,
+          "est_cost_rmb": 0.00382
+        },
+        {
+          "id": "local210",
+          "db": "delivery_center",
+          "passed": false,
+          "reason": "row_count(25 vs 21)",
+          "steps": 5,
+          "tokens": 9913,
+          "latency_s": 7.04,
+          "est_cost_rmb": 0.0082
+        },
+        {
+          "id": "local219",
+          "db": "EU_soccer",
+          "passed": false,
+          "reason": "row_count(10 vs 11)",
+          "steps": 5,
+          "tokens": 20674,
+          "latency_s": 5.98,
+          "est_cost_rmb": 0.01671
+        },
+        {
+          "id": "local301",
+          "db": "bank_sales_trading",
+          "passed": false,
+          "reason": "row_count(10 vs 3)",
+          "steps": 5,
+          "tokens": 7941,
+          "latency_s": 12.56,
+          "est_cost_rmb": 0.00693
+        },
+        {
+          "id": "local309",
+          "db": "f1",
+          "passed": false,
+          "reason": "row_count(10 vs 75)",
+          "steps": 5,
+          "tokens": 6687,
+          "latency_s": 5.03,
+          "est_cost_rmb": 0.00553
+        }
+      ]
+    },
+    {
+      "arm": "qwen-max",
+      "passed": 2,
+      "total": 21,
+      "ex_accuracy": 0.0952,
+      "avg_steps": 3.52,
+      "avg_tokens": 6442.7,
+      "avg_latency_s": 30.6,
+      "est_cost_rmb": 0.49812,
+      "details": [
+        {
+          "id": "local003",
+          "db": "E_commerce",
+          "passed": false,
+          "reason": "row_count(3 vs 11)",
+          "steps": 4,
+          "tokens": 12992,
+          "latency_s": 66.6,
+          "est_cost_rmb": 0.04912
+        },
+        {
+          "id": "local004",
+          "db": "E_commerce",
+          "passed": false,
+          "reason": "values",
+          "steps": 2,
+          "tokens": 2987,
+          "latency_s": 17.73,
+          "est_cost_rmb": 0.01214
+        },
+        {
+          "id": "local008",
+          "db": "Baseball",
+          "passed": false,
+          "reason": "row_count(1629 vs 4)",
+          "steps": 5,
+          "tokens": 12994,
+          "latency_s": 52.55,
+          "est_cost_rmb": 0.04361
+        },
+        {
+          "id": "local017",
+          "db": "California_Traffic_Collision",
+          "passed": false,
+          "reason": "row_count(6 vs 1)",
+          "steps": 3,
+          "tokens": 5877,
+          "latency_s": 29.45,
+          "est_cost_rmb": 0.02088
+        },
+        {
+          "id": "local019",
+          "db": "WWE",
+          "passed": false,
+          "reason": "values",
+          "steps": 4,
+          "tokens": 4260,
+          "latency_s": 19.65,
+          "est_cost_rmb": 0.01454
+        },
+        {
+          "id": "local022",
+          "db": "IPL",
+          "passed": false,
+          "reason": "row_count(277 vs 7)",
+          "steps": 3,
+          "tokens": 3234,
+          "latency_s": 14.05,
+          "est_cost_rmb": 0.01128
+        },
+        {
+          "id": "local023",
+          "db": "IPL",
+          "passed": false,
+          "reason": "values",
+          "steps": 4,
+          "tokens": 6385,
+          "latency_s": 26.56,
+          "est_cost_rmb": 0.02302
+        },
+        {
+          "id": "local029",
+          "db": "Brazilian_E_Commerce",
+          "passed": false,
+          "reason": "no_sql",
+          "steps": 5,
+          "tokens": 6853,
+          "latency_s": 21.78,
+          "est_cost_rmb": 0.02275
+        },
+        {
+          "id": "local038",
+          "db": "Pagila",
+          "passed": false,
+          "reason": "col_count(4 vs 1)",
+          "steps": 3,
+          "tokens": 5218,
+          "latency_s": 24.84,
+          "est_cost_rmb": 0.01928
+        },
+        {
+          "id": "local039",
+          "db": "Pagila",
+          "passed": false,
+          "reason": "col_count(2 vs 1)",
+          "steps": 3,
+          "tokens": 3844,
+          "latency_s": 18.87,
+          "est_cost_rmb": 0.01414
+        },
+        {
+          "id": "local058",
+          "db": "education_business",
+          "passed": false,
+          "reason": "col_count(3 vs 2)",
+          "steps": 2,
+          "tokens": 2980,
+          "latency_s": 22.81,
+          "est_cost_rmb": 0.01419
+        },
+        {
+          "id": "local066",
+          "db": "modern_data",
+          "passed": false,
+          "reason": "row_count(1 vs 12)",
+          "steps": 5,
+          "tokens": 9066,
+          "latency_s": 47.88,
+          "est_cost_rmb": 0.03411
+        },
+        {
+          "id": "local065",
+          "db": "modern_data",
+          "passed": true,
+          "reason": "matched",
+          "steps": 3,
+          "tokens": 4378,
+          "latency_s": 21.37,
+          "est_cost_rmb": 0.01666
+        },
+        {
+          "id": "local075",
+          "db": "bank_sales_trading",
+          "passed": false,
+          "reason": "row_count(0 vs 9)",
+          "steps": 3,
+          "tokens": 3346,
+          "latency_s": 13.48,
+          "est_cost_rmb": 0.01225
+        },
+        {
+          "id": "local078",
+          "db": "bank_sales_trading",
+          "passed": false,
+          "reason": "exec_error:OperationalError",
+          "steps": 3,
+          "tokens": 4387,
+          "latency_s": 22.73,
+          "est_cost_rmb": 0.01629
+        },
+        {
+          "id": "local131",
+          "db": "EntertainmentAgency",
+          "passed": false,
+          "reason": "row_count(25 vs 20)",
+          "steps": 2,
+          "tokens": 2120,
+          "latency_s": 6.44,
+          "est_cost_rmb": 0.00702
+        },
+        {
+          "id": "local163",
+          "db": "education_business",
+          "passed": true,
+          "reason": "matched",
+          "steps": 4,
+          "tokens": 5354,
+          "latency_s": 26.17,
+          "est_cost_rmb": 0.01931
+        },
+        {
+          "id": "local210",
+          "db": "delivery_center",
+          "passed": false,
+          "reason": "budget_or_timeout",
+          "steps": 5,
+          "tokens": 11037,
+          "latency_s": 67.8,
+          "est_cost_rmb": 0.04632
+        },
+        {
+          "id": "local219",
+          "db": "EU_soccer",
+          "passed": false,
+          "reason": "no_sql",
+          "steps": 5,
+          "tokens": 16152,
+          "latency_s": 58.56,
+          "est_cost_rmb": 0.05404
+        },
+        {
+          "id": "local301",
+          "db": "bank_sales_trading",
+          "passed": false,
+          "reason": "col_count(4 vs 5)",
+          "steps": 2,
+          "tokens": 3283,
+          "latency_s": 23.68,
+          "est_cost_rmb": 0.01454
+        },
+        {
+          "id": "local309",
+          "db": "f1",
+          "passed": false,
+          "reason": "row_count(68 vs 75)",
+          "steps": 4,
+          "tokens": 8550,
+          "latency_s": 39.69,
+          "est_cost_rmb": 0.03263
+        }
+      ]
+    }
+  ]
+}
