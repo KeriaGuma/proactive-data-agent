@@ -26,7 +26,13 @@ from dotenv import load_dotenv
 
 from chatbi.context.bm25 import BM25Index
 from chatbi.context.embeddings import CachedEmbedder, FeatureHashEmbedder, HTTPEmbedder, cosine_similarity
-from chatbi.context.hybrid_rag import expand_fk_closure, reciprocal_rank_fusion
+from chatbi.context.hybrid_rag import (
+    BailianReranker,
+    HierarchicalTableRetriever,
+    enrich_schema_graph_with_rsi,
+    expand_fk_closure,
+    reciprocal_rank_fusion,
+)
 from chatbi.contracts import Table
 from chatbi.engine.storage import Store
 from chatbi.guardrails.sanity import audit_execution_result
@@ -578,6 +584,7 @@ def main() -> None:
     parser.add_argument("--with-auto-profile", action="store_true", help="Enable zero-leakage automated data profiling + post-execution sanity checks + 8 steps.")
     parser.add_argument("--with-rsi-semantics", action="store_true", help="Enable Push-mode Verifiable RSI auto_semantics.yaml (inject full semantic cards into prompt).")
     parser.add_argument("--rsi-pull", action="store_true", help="Enable Pull-mode Verifiable RSI: keep lightweight v1 auto_profile prompt + 1-line index + on-demand lookup_verified_semantics tool.")
+    parser.add_argument("--use-prod-retrieval", action="store_true", help="Use production HierarchicalTableRetriever (gte-rerank-v2 + dynamic cutoff 8..15 + RSI FK graph + wide-table pruning).")
     parser.add_argument("--rsi-dir", default="auto_semantics", help="Subdirectory under var/benchmarks/spider2-lite/ containing bootstrapped RSI YAML files.")
     parser.add_argument("--enable-thinking", action="store_true", help="Enable model reasoning/thinking mode (e.g. Bailian Qwen enable_thinking=True).")
     parser.add_argument("--thinking-budget", type=int, default=2048, help="Max thinking tokens per step when --enable-thinking is set.")
@@ -646,6 +653,23 @@ def main() -> None:
                         if rt not in existing_tgts:
                             ents[lt].setdefault("foreign_keys", []).append({"target_table": rt})
 
+    prod_retrievers: dict[str, HierarchicalTableRetriever] = {}
+    if args.use_prod_retrieval:
+        reranker = BailianReranker.from_env()
+        fk_rsi_docs: dict[str, dict[str, Any]] = {}
+        for sub in ("auto_semantics_v2", "auto_semantics"):
+            sdir = SPIDER2_ROOT / sub
+            if sdir.exists():
+                for yf in sdir.glob("*.yaml"):
+                    if yf.stem not in fk_rsi_docs:
+                        fk_rsi_docs[yf.stem] = yaml.safe_load(yf.read_text(encoding="utf-8"))
+        fk_rsi_low = {k.lower(): v for k, v in fk_rsi_docs.items()}
+        for db_name, dbg in per_db.items():
+            if len(dbg["entities"]) > 8:
+                doc_match = fk_rsi_docs.get(db_name) or fk_rsi_low.get(db_name.lower())
+                enr = enrich_schema_graph_with_rsi(dbg, {db_name: doc_match} if doc_match else {}, federated=False)
+                prod_retrievers[db_name.lower()] = HierarchicalTableRetriever(enr, embedder=embedder, reranker=reranker)
+
     ready_tasks = []
     for r in rows:
         iid = r["instance_id"]
@@ -679,7 +703,33 @@ def main() -> None:
             except Exception:
                 continue
 
-        ddls, tnames = _retrieve_db_context(r["question"], db_graph, embedder, top_k=8)
+        if args.use_prod_retrieval and r["db"].lower() in prod_retrievers:
+            hres = prod_retrievers[r["db"].lower()].retrieve(
+                r["question"],
+                use_domain_routing=False,
+                coarse_k=30,
+                top_k=15,
+                use_reranker=True,
+                use_fk_closure=True,
+                max_fk_bridges=4,
+                dynamic_cutoff=True,
+                min_k=8,
+                max_k=15,
+                score_ratio_threshold=0.25,
+                prune_wide_tables=True,
+                wide_col_threshold=40,
+                keep_top_cols=25,
+            )
+            ddls, tnames = [], []
+            for tid in hres.selected_tables:
+                if tid in db_graph["entities"]:
+                    tnames.append(db_graph["entities"][tid]["table"])
+                    if tid in hres.pruned_tables and hres.pruned_tables[tid].get("pruned"):
+                        ddls.append(hres.pruned_tables[tid]["pruned_ddl"])
+                    else:
+                        ddls.append(db_graph["entities"][tid]["ddl"])
+        else:
+            ddls, tnames = _retrieve_db_context(r["question"], db_graph, embedder, top_k=8)
         task_rsi_doc: dict[str, Any] | None = None
         task_rsi_index = ""
         if args.rsi_pull:
@@ -700,9 +750,13 @@ def main() -> None:
 
     use_enhanced = args.with_auto_profile or args.with_rsi_semantics or args.rsi_pull
     mode_tag = (
-        "rsi_pull+auto_profile+sanity+8steps"
-        if args.rsi_pull
-        else ("rsi_auto_semantics+sanity+8steps" if args.with_rsi_semantics else ("auto_profile+sanity+8steps" if args.with_auto_profile else "raw_ddl+5steps"))
+        "prod_rag+auto_profile+sanity+8steps"
+        if args.use_prod_retrieval and args.with_auto_profile
+        else (
+            "rsi_pull+auto_profile+sanity+8steps"
+            if args.rsi_pull
+            else ("rsi_auto_semantics+sanity+8steps" if args.with_rsi_semantics else ("auto_profile+sanity+8steps" if args.with_auto_profile else "raw_ddl+5steps"))
+        )
     )
     print(f"Prepared {len(ready_tasks)} executable Spider 2.0-Lite tasks (mode={mode_tag}, full_local={args.full_local}, embedder={embedder.model_id}).", flush=True)
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
