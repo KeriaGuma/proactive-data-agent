@@ -133,15 +133,20 @@
 *(原始归档：[`spider2-lite-e2e-v1-qwen4-max.json`](../evaluation/results/spider2-lite-e2e-v1-qwen4-max.json)、[`spider2-lite-e2e-v3-qwen4-max.json`](../evaluation/results/spider2-lite-e2e-v3-qwen4-max.json)、[`spider2-lite-e2e-v3-rsi-v2-qwen4-max.json`](../evaluation/results/spider2-lite-e2e-v3-rsi-v2-qwen4-max.json)、[`spider2-lite-e2e-v6-rsi-pull-qwen4-max.json`](../evaluation/results/spider2-lite-e2e-v6-rsi-pull-qwen4-max.json)、[`spider2-lite-e2e-v5-qwen4-max.json`](../evaluation/results/spider2-lite-e2e-v5-qwen4-max.json)。)*
 
 **关键科学结论（Push vs Pull 消融与离线 RSI 边界）**：
-1. **轻量级数据画像 + 实时只读 SQL 探针 + 后置审计 (`v1`) 在旗舰模型上保持全场最优（`15/21 = 71.4%`，单步 `3,496` Token、最快 `11.15s`、最省 `¥0.876`）**，且在 `qwen4-max` 上关闭显式 thinking（`v3`）即可追平开启 thinking（`v5`）并提速 **34.9%**，因此生产强档默认 `CHATBI_STRONG_THINKING=0`。
+1. **轻量级数据画像 + 实时只读 SQL 探针 + 后置审计 (`v1`) 在 21 题子集上保持最优（`15/21 = 71.4%`，单步 `3,496` Token、最快 `11.15s`）**；需要注意的是，在 21 题小样本上关闭与开启思考模式打平（`13/21` vs `13/21`），但在下文 **135 题全量配对实验** 中思考模式展现出高度显著优势（$p = 0.0072$），因此生产强档默认启用 `CHATBI_STRONG_THINKING=1`。
 2. **Pull 范式（`v6`）成功消除了 Push 的上下文税**：将 RSI v2 改为一行 ~50 Token 索引 + `lookup_verified_semantics(table, columns)` 按需工具后，单步上下文负载从 Push 的 `4,631` 降至 **`3,698` Token/步（−20.1%）**，成功挽回 Push 失分的 `local075`，且在模型实际调用 Pull 的全部 12 题上与 `v1` 持平（`8/12 = 66.7%`，0 退化；与 `v1` 的 2 题差异均发生在 `lookup=0` 题，属运行随机波动，Exact McNemar $p = 0.50$）。其主要代价是在简单多表题上额外多耗 1~3 次工具轮次（`4.48 → 4.86` 步）。
 3. **5 组共同失败的 6 题（`local003`/`029`/`066`/`131`/`301`/`309`）锁定“不可观测业务口径”硬天花板**：无论离线零泄漏 RSI 采用 Push、Pull、确定性探针、旗舰假设证伪还是开启思考模式，这 6 题均 0 突破——因为缺失的是**无法从物理库反推的人类业务定义**（如 RFM 11 分群阈值、订单级 vs 支付流水级口径）。这用完整 5 组硬数据印证了本项目的核心定位：**`AutoSemanticBootstrapper` 应作为离线数据接入与本体草稿生成 Copilot，而生产级高准确率必须依靠受治理的 Business Ontology 指标契约与在线用户纠偏飞轮。**
 
-### 5.5 完整外部基准：Spider 2.0-Lite Local SQLite 全量 135/135 实测（30 个真实企业库，432 张表）
+### 5.5 完整外部基准：Spider 2.0-Lite Local SQLite 全量 135/135 配对实测（30 个真实企业库，432 张表）
 
-在拉齐官方 `evaluation_suite/gold/exec_result/` 全部 **328 个多等价答案 CSV**（对齐官方 `evaluate.py` 的 `compare_multi_pandas_table` 判分口径）并补齐全部 30 个 `.sqlite` 库 Schema（含 `sqlite_master` 自动补抽 `Db-IMDB` 与 `sqlite-sakila`）后，使用最强性价比配置 **`qwen4-max` + `v1`（轻量脱敏画像 + Sanity Gate + 双水位线 Tool Masking，8 步，0 人工口径泄漏）** 跑满 **Spider 2.0-Lite Local SQLite 全量 135/135 题**（存档于 [`spider2-lite-local135-v1-qwen4-max.json`](../evaluation/results/spider2-lite-local135-v1-qwen4-max.json)）：
+在拉齐官方 `evaluation_suite/gold/exec_result/` 全部 **328 个多等价答案 CSV**（对齐官方 `evaluate.py` 的 `compare_multi_pandas_table` 判分口径）并补齐全部 30 个 `.sqlite` 库 Schema（含 `sqlite_master` 自动补抽 `Db-IMDB` 与 `sqlite-sakila`）后，在 **`qwen4-max` + `v1`（单路径 Pass@1、轻量脱敏画像 + Sanity Gate + 双水位线 Tool Masking，8 步硬上限，0 人工口径泄漏）** 上完成关闭 vs 开启流式思考模式（`stream=True, thinking_budget=2048`）的单变量全量 135 题配对消融（存档于 [`spider2-lite-local135-v1-qwen4-max.json`](../evaluation/results/spider2-lite-local135-v1-qwen4-max.json) 与 [`spider2-lite-local135-v1-thinking-qwen4-max.json`](../evaluation/results/spider2-lite-local135-v1-thinking-qwen4-max.json)）：
 
-- **总成绩**：**Official EX = `77 / 135 (57.0%)`** | **Strict EX（严格等列数）= `62 / 135 (45.9%)`**
-- **稳定性与效率**：`134 / 135 (99.3%)` 生成合法可执行 SQL（仅 1 例 `sql_exec_error`，**0 例 LLM 报错 / 超时 / 崩溃**）；均步数 `5.13` 步、均 Token `18,737`、均耗时 `17.81s`，135 题总计费仅 **`¥6.92`（单题 ¥0.051）**。
-- **按库表现亮点**：`chinook` (3/3)、`Pagila` (2/2)、`northwind` (2/2) 满分；`Db-IMDB` (4/5, 80.0%)、`EU_soccer` (4/5, 80.0%)、`modern_data` (5/7, 71.4%)、`sqlite-sakila` (5/7, 71.4%)、`bank_sales_trading` (10/15, 66.7%)、`complex_oracle` (4/6, 66.7%)、`city_legislation` (6/10, 60.0%) 均表现稳健；长尾难点集中在 `log` 会话状态机 (1/5)、`stacking` 递归装箱 (0/3) 与 `oracle_sql` (3/8)。
-- **58 例未通过误差分布**：业务口径/逻辑偏差 `31` 例 (`53.4%`)、行粒度/过滤边界偏差 `21` 例 (`36.2%`)、输出列数不足 `5` 例 (`8.6%`)、SQL 执行错误仅 `1` 例 (`1.7%`)。
+| 配置（仅改变 `enable_thinking`） | Official EX（官方多答案 CSV） | Strict EX（严格等列数） | 均步数 | 打满 8 步（失败） | 均耗时 | 135 题总成本 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`v1` 关闭思考模式** (`qwen4-max`) | `77 / 135 (57.0%)` | `62 / 135 (45.9%)` | 5.13 | 34 题（23 败） | 17.81s | ¥6.92 |
+| **`v1` 流式思考模式** (**`qwen4-max`**, `budget=2048`) | **`90 / 135 (66.7%)`** | **`78 / 135 (57.8%)`** | **4.33** | **17 题（10 败）** | 23.18s | **¥7.19** |
+| **净变化 & Exact McNemar 检验** | **+9.7 pp (+13 题)**<br>赢 17 输 4，**$p = 0.0072$** | **+11.9 pp (+16 题)**<br>赢 22 输 6，**$p = 0.0037$** | **−15.6%** | **打满腰斩 (−50%)** | +5.37s | **+¥0.27 (+3.9%)** |
+
+- **核心工程洞察（小样本误判 → 大样本纠偏）**：此前 21 题小样本上开/关思考碰巧打平（`13/21` vs `13/21`, $p=1.0$），扩至 135 题（6.4× 样本量）后思考模式展现出高度统计显著提升（$p = 0.0072$ / $p = 0.0037$），且因显著减少盲目试错（均步数 `5.13 → 4.33`、打满 8 步腰斩 `34 → 17`），总成本仅微增 **+3.9%（单题 ¥0.053）**，可执行率维持 **`99.3% (134/135)`（0 例超时/报错）**，因此生产强档默认切回 `CHATBI_STRONG_THINKING=1`（两臂并集达 `94/135 = 69.6%`）。
+- **按库表现亮点（思考模式，30 库中 9 库满分、19 库 ≥ 60%）**：`complex_oracle` 从 `4/6 → 6/6 (100%)`、`IPL` 从 `5/11 → 8/11 (72.7%)`、`city_legislation` 从 `6/10 → 8/10 (80.0%)`、`oracle_sql` 从 `3/8 → 5/8 (62.5%)`、`modern_data` 从 `5/7 → 6/7 (85.7%)`，`AdventureWorks`/`electronic_sales`/`log`/`stacking` 均实现破零或翻倍。
+- **剩余 45 例未通过误差分布**：业务口径/逻辑偏差 `27` 例 (`60.0%`)、行粒度/过滤边界偏差 `12` 例 (`26.7%`，较关闭思考的 21 例大幅下降)、输出列数不足 `5` 例 (`11.1%`)、SQL 执行错误仅 `1` 例 (`2.2%`)。

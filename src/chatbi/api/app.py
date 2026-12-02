@@ -145,7 +145,7 @@ def _optional_tier_model_from_env(primary_env: str, fallback_env: str, *, allow_
     model_name = (os.getenv(primary_env) or os.getenv(fallback_env) or "").strip()
     if not (key and model_name):
         return None
-    thinking_on = allow_thinking and os.getenv("CHATBI_STRONG_THINKING", "0") == "1"
+    thinking_on = allow_thinking and os.getenv("CHATBI_STRONG_THINKING", "1") == "1"
     return HTTPModel(
         base_url=base,
         key=key,
