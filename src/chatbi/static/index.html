@@ -9,7 +9,7 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="badge-accent">ChatBI v0.4</span>
+      <span class="badge-accent">ChatBI v0.5</span>
       <strong>Proactive Data Agent &amp; Business Ontology</strong>
       <nav class="tab-nav">
         <button id="tabProactive" type="button" class="tab-btn active">🛡️ 主动看护中心 <span id="openAlertBadge" class="pill">0</span></button>
@@ -24,6 +24,13 @@
           <option value="agent">Fast ReAct Agent</option>
           <option value="workflow">5-Node Workflow</option>
           <option value="investigate">Deep Investigation (假设归因)</option>
+        </select>
+      </label>
+      <label>护栏模式
+        <select id="guardrailModeSelect" aria-label="AST 语义护栏灰度模式">
+          <option value="strict">Strict (严格拦截)</option>
+          <option value="standard">Standard (标准生产)</option>
+          <option value="observe">Observe (仅观测告警)</option>
         </select>
       </label>
       <label>租户行级权限 (AST RLS)
@@ -136,8 +143,45 @@
 
     <aside class="inspector-pane">
       <div class="card">
-        <h4>实时推理轨迹 (SSE Event Stream)</h4>
-        <ul id="traceList" class="trace-list"></ul>
+        <div class="card-head-row">
+          <h4>实时推理轨迹 (SSE Event Stream)</h4>
+          <div class="trace-actions">
+            <span id="checkpointBadge" class="status-pill status-idle" title="SQLite WAL 持久化检查点数">WAL: 0</span>
+            <button id="cancelRunBtn" type="button" class="btn-tiny btn-danger" style="display:none">⏹ 取消</button>
+            <button id="resumeRunBtn" type="button" class="btn-tiny" disabled title="从最新 WAL Checkpoint 断点续传">⏯ 断点续传</button>
+          </div>
+        </div>
+        <ul id="traceList" class="trace-list" aria-live="polite"></ul>
+      </div>
+      <div class="card">
+        <div class="card-head-row">
+          <h4>⏱️ OTel Trace 耗时瀑布流 (Span Waterfall)</h4>
+          <div class="trace-actions">
+            <button id="refreshTraceBtn" type="button" class="btn-tiny">↻ 刷新</button>
+            <a class="btn-tiny" href="/api/v1/metrics" target="_blank" rel="noopener" style="text-decoration:none">📈 Metrics</a>
+          </div>
+        </div>
+        <div id="traceWaterfall" class="waterfall-box" aria-live="polite">完成一次推理或断点续传后自动渲染 OTel Span 耗时瀑布流</div>
+      </div>
+      <div class="card">
+        <details class="mcp-sandbox" open>
+          <summary>🛡️ SQL 护栏预检沙箱 (MCP <code>validate_sql</code> · 零模型即插即用)</summary>
+          <div class="mcp-presets">
+            <button type="button" class="btn-tiny" data-mcp-preset="chasm">1:N 扇出陷阱</button>
+            <button type="button" class="btn-tiny" data-mcp-preset="pii">PII 列越权</button>
+            <button type="button" class="btn-tiny" data-mcp-preset="cte_bypass">CTE 遮蔽绕过</button>
+            <button type="button" class="btn-tiny" data-mcp-preset="safe">合规 SQL</button>
+          </div>
+          <textarea id="mcpSqlInput" rows="3" aria-label="待预检 SQL">SELECT SUM(oi.price) AS gmv
+FROM orders o
+JOIN order_items oi ON o.order_id = oi.order_id
+JOIN order_payments op ON o.order_id = op.order_id</textarea>
+          <div class="mcp-bar">
+            <span class="muted-text">复用当前顶栏 <strong>护栏模式</strong> 与 <strong>租户权限</strong>（安全红线永不降级）</span>
+            <button id="mcpValidateBtn" type="button" class="btn-primary btn-sm">⚡ MCP 预检</button>
+          </div>
+          <div id="mcpValidateResult" class="mcp-result" aria-live="polite">点击「MCP 预检」体验 observe / standard / strict 三档拦截与行号级修复建议</div>
+        </details>
       </div>
       <div class="card">
         <h4>可视化图表 (Auto Chart)</h4>

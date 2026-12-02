@@ -22,6 +22,7 @@ from chatbi.contracts import AnalysisGoal, Plan, StreamEvent, Strict, uid
 from chatbi.engine.database import Database, SQLRejected, readonly_sql
 from chatbi.engine.storage import Store, dumps
 from chatbi.guardrails.semantics import ASSETS_ROOT, Catalog
+from chatbi.guardrails.sql_ast import effective_guardrail_mode
 from chatbi.models import HTTPModel, Model
 from chatbi.mcp_server import ChatBIMCPServer
 from chatbi.observability import METRICS
@@ -70,6 +71,7 @@ class ChatStreamRequest(Strict):
     session_id: str = Field(default_factory=lambda: uid("sess"), min_length=1, max_length=100)
     message: str = Field(min_length=1, max_length=4000)
     mode: Literal["auto", "agent", "workflow", "investigate"] = "auto"
+    guardrail_mode: Literal["observe", "standard", "strict"] | None = None
     goal: AnalysisGoal | None = None
     clarification_id: str | None = None
     request_id: str | None = None
@@ -78,6 +80,7 @@ class ChatStreamRequest(Strict):
 class ChatResumeRequest(Strict):
     session_id: str = Field(min_length=1, max_length=100)
     run_id: str | None = None
+    guardrail_mode: Literal["observe", "standard", "strict"] | None = None
 
 
 class CompiledPlanRequest(Strict):
@@ -353,6 +356,7 @@ def create_app(
             "currency": cat.currency,
             "window": [str(cat.spec.start), str(cat.spec.end)],
             "strict_auth": strict_auth,
+            "default_guardrail_mode": os.getenv("CHATBI_GUARDRAIL_MODE", "strict"),
             "metrics": [
                 {"id": m["id"], "name": m["name"], "compiled": m["id"] in cat.contracts}
                 for m in cat.data["metrics"]
@@ -459,7 +463,17 @@ def create_app(
                 )
                 db = Database(db_loc, tenant_scope=principal.scope, rls_policies=cat.rls_policies, restricted_columns=cat.restricted_columns)
                 exec_policy = os.getenv("CHATBI_EXECUTION_POLICY", "cached_planned")
-                tools = Tools(db, cat, store, knowledge_dir=k_dir, retriever=retriever, policy=exec_policy, on_event=push_event)
+                eff_guardrail = effective_guardrail_mode(os.getenv("CHATBI_GUARDRAIL_MODE", "strict"), req.guardrail_mode)
+                tools = Tools(
+                    db,
+                    cat,
+                    store,
+                    knowledge_dir=k_dir,
+                    retriever=retriever,
+                    policy=exec_policy,
+                    guardrail_mode=eff_guardrail,
+                    on_event=push_event,
+                )
                 orchestrator = AdaptiveOrchestrator(
                     model,
                     tools,
@@ -545,7 +559,17 @@ def create_app(
                 )
                 db = Database(db_loc, tenant_scope=principal.scope, rls_policies=cat.rls_policies, restricted_columns=cat.restricted_columns)
                 exec_policy = os.getenv("CHATBI_EXECUTION_POLICY", "cached_planned")
-                tools = Tools(db, cat, store, knowledge_dir=k_dir, retriever=retriever, policy=exec_policy, on_event=push_event)
+                eff_guardrail = effective_guardrail_mode(os.getenv("CHATBI_GUARDRAIL_MODE", "strict"), req.guardrail_mode)
+                tools = Tools(
+                    db,
+                    cat,
+                    store,
+                    knowledge_dir=k_dir,
+                    retriever=retriever,
+                    policy=exec_policy,
+                    guardrail_mode=eff_guardrail,
+                    on_event=push_event,
+                )
                 orchestrator = AdaptiveOrchestrator(
                     model,
                     tools,

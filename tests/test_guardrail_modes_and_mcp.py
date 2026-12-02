@@ -232,3 +232,62 @@ def test_a3_mcp_validate_sql_firewall_and_no_downgrade(sample_warehouse: str, tm
     assert ok_body["security_passed"] is True
     assert ok_body["rls_rewritten"] is True
     assert "__rls_" in ok_body["effective_sql"]
+
+
+def test_workbench_ui_guardrail_mode_and_mcp_endpoint(sample_warehouse, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from chatbi.api.app import create_app
+
+    monkeypatch.setenv("CHATBI_GUARDRAIL_MODE", "strict")
+    app = create_app(database_path=sample_warehouse, state_db_path=str(tmp_path / "wb_state.sqlite"))
+    client = TestClient(app)
+
+    # 1. Workbench HTML includes v0.5 guardrail mode selector, Trace waterfall, Resume & MCP sandbox
+    html = client.get("/").text
+    assert "guardrailModeSelect" in html
+    assert "traceWaterfall" in html
+    assert "resumeRunBtn" in html
+    assert "mcpValidateBtn" in html
+
+    # 2. Catalog exposes default_guardrail_mode
+    cat_resp = client.get("/api/v1/catalog").json()
+    assert cat_resp["default_guardrail_mode"] == "strict"
+
+    # 3. MCP validate_sql under strict server floor: cannot downgrade to observe
+    chasm_sql = (
+        "SELECT SUM(oi.price) FROM orders o "
+        "JOIN order_items oi ON o.order_id = oi.order_id "
+        "JOIN order_payments op ON o.order_id = op.order_id"
+    )
+    strict_rpc = client.post(
+        "/api/v1/mcp",
+        headers={"X-Tenant-Principal": "sp_manager"},
+        json={
+            "jsonrpc": "2.0",
+            "id": "ui-1",
+            "method": "tools/call",
+            "params": {"name": "validate_sql", "arguments": {"sql": chasm_sql, "mode": "observe"}},
+        },
+    ).json()
+    strict_body = json.loads(strict_rpc["result"]["content"][0]["text"])
+    assert strict_body["mode"] == "strict"
+    assert strict_body["allowed"] is False
+    assert strict_body["rls_rewritten"] is True
+    assert strict_body["blocking"][0]["suggested_fix"]
+
+    # 4. Under observe rollout floor: observe warns & allows, while strict tightens & blocks
+    monkeypatch.setenv("CHATBI_GUARDRAIL_MODE", "observe")
+    observe_rpc = client.post(
+        "/api/v1/mcp",
+        headers={"X-Tenant-Principal": "sp_manager"},
+        json={
+            "jsonrpc": "2.0",
+            "id": "ui-2",
+            "method": "tools/call",
+            "params": {"name": "validate_sql", "arguments": {"sql": chasm_sql, "mode": "observe"}},
+        },
+    ).json()
+    observe_body = json.loads(observe_rpc["result"]["content"][0]["text"])
+    assert observe_body["mode"] == "observe"
+    assert observe_body["allowed"] is True
+    assert len(observe_body["warnings"]) >= 1

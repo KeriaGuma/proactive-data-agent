@@ -222,3 +222,32 @@ def test_bootstrapper_v2_verifies_and_falsifies_llm_hypotheses(tmp_path: Path):
 
     missing = lookup_verified_semantics(doc, "nonexistent_table")
     assert missing["ok"] is False
+
+
+def test_cli_bootstrap_semantics_subcommand(tmp_path: Path, capsys, monkeypatch):
+    import json
+    from chatbi.cli import main as cli_main
+
+    monkeypatch.setattr("chatbi.cli.load_dotenv", lambda *a, **kw: False)
+
+    db_file = tmp_path / "cli_demo.sqlite"
+    conn = sqlite3.connect(db_file)
+    conn.executescript(
+        """
+        CREATE TABLE products (product_id INTEGER, name TEXT);
+        INSERT INTO products VALUES (1, 'A'), (2, 'B');
+        CREATE TABLE sales (sale_id INTEGER, product_id INTEGER, amount TEXT);
+        INSERT INTO sales VALUES (10, 1, '12.5 usd'), (11, 2, 'null');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    out_yaml = tmp_path / "out_semantics.yaml"
+    cli_main(["bootstrap-semantics", "--sqlite-db", str(db_file), "--output", str(out_yaml)])
+    captured = json.loads(capsys.readouterr().out)
+
+    assert out_yaml.exists()
+    assert captured["database"] == "cli_demo"
+    assert captured["stats"]["table_count"] == 2
+    assert captured["stats"]["verified_implicit_fks"] >= 1

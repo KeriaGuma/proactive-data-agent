@@ -17,6 +17,7 @@ from chatbi.engine.database import Database, import_olist
 from chatbi.engine.storage import Store, dumps
 from chatbi.guardrails.semantics import ASSETS_ROOT, PROJECT_ROOT, Catalog
 from chatbi.models import HTTPModel
+from chatbi.ontology.bootstrapper import AutoSemanticBootstrapper
 from chatbi.orchestration.investigation import InvestigationRuntime
 from chatbi.orchestration.runtime import Runtime
 from chatbi.orchestration.tools import Tools
@@ -133,6 +134,16 @@ def main(argv: list[str] | None = None) -> None:
     p_fb.add_argument("--database", default="var/olist.duckdb")
     p_fb.add_argument("--state-db", default="var/state.sqlite")
     p_fb.add_argument("--push-chat-id", default=None, help="Optional Feishu chat_id to push latest open alerts on startup and bind thread IDs")
+
+    p_bs = sub.add_parser(
+        "bootstrap-semantics",
+        help="Run zero-leakage Verifiable RSI semantic bootstrapping on any SQLite database -> auto_semantics.yaml",
+    )
+    p_bs.add_argument("--sqlite-db", type=Path, required=True, help="Path to target read-only SQLite database")
+    p_bs.add_argument("--output", type=Path, default=None, help="Output YAML path (defaults to var/<db>_auto_semantics.yaml)")
+    p_bs.add_argument("--with-llm", action="store_true", help="Enable flagship LLM hypothesis generation + SQLite falsification")
+    p_bs.add_argument("--model", default=None, help="Optional model override when --with-llm is set (defaults to CHATBI_STRONG_MODEL/CHATBI_MODEL)")
+    p_bs.add_argument("--sample-limit", type=int, default=5000, help="Row sample cap per probe (default 5000)")
 
     args = parser.parse_args(argv)
 
@@ -399,6 +410,41 @@ def main(argv: list[str] | None = None) -> None:
         print("ChatBI Feishu Bidirectional Bot started (WebSocket long-connection mode). Press Ctrl+C to stop.")
         cli = lark.ws.Client(app_id, app_secret, event_handler=handler, log_level=lark.LogLevel.INFO)
         cli.start()
+        return
+
+    if args.cmd == "bootstrap-semantics":
+        db_path = args.sqlite_db
+        if not db_path.exists():
+            raise SystemExit(f"SQLite database not found: {db_path}")
+        out_path = args.output or (Path("var") / f"{db_path.stem}_auto_semantics.yaml")
+        llm = None
+        if args.with_llm:
+            base = os.getenv("CHATBI_API_BASE") or os.getenv("ENTERPRISE_LLM_API_BASE")
+            key = os.getenv("CHATBI_API_KEY") or os.getenv("ENTERPRISE_LLM_API_KEY")
+            mname = args.model or os.getenv("CHATBI_STRONG_MODEL") or os.getenv("CHATBI_MODEL") or "qwen4-max"
+            if not (base and key):
+                raise SystemExit("CHATBI_API_BASE / CHATBI_API_KEY required when --with-llm is enabled")
+            llm = HTTPModel(base_url=base, key=key, model=mname)
+        boot = AutoSemanticBootstrapper(
+            db_path,
+            model=llm,
+            sample_limit=args.sample_limit,
+            enable_llm_hypotheses=bool(args.with_llm),
+        )
+        doc = boot.bootstrap(save_yaml=out_path)
+        print(
+            dumps(
+                {
+                    "database": doc["database"],
+                    "version": doc["version"],
+                    "output_yaml": str(out_path),
+                    "stats": doc["stats"],
+                    "composite_joins_preview": (doc.get("composite_joins") or [])[:5],
+                    "rejected_hypotheses_sample": (doc.get("rejected_hypotheses") or [])[:5],
+                }
+            )
+        )
+        return
 
 
 if __name__ == "__main__":

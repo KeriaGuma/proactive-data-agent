@@ -18,8 +18,19 @@
 
   const principalSelect = document.getElementById("principalSelect");
   const modeSelect = document.getElementById("modeSelect");
+  const guardrailModeSelect = document.getElementById("guardrailModeSelect");
   const timeline = document.getElementById("timeline");
   const traceList = document.getElementById("traceList");
+  const checkpointBadge = document.getElementById("checkpointBadge");
+  const cancelRunBtn = document.getElementById("cancelRunBtn");
+  const resumeRunBtn = document.getElementById("resumeRunBtn");
+  const refreshTraceBtn = document.getElementById("refreshTraceBtn");
+  const traceWaterfall = document.getElementById("traceWaterfall");
+  const mcpSqlInput = document.getElementById("mcpSqlInput");
+  const mcpValidateBtn = document.getElementById("mcpValidateBtn");
+  const mcpValidateResult = document.getElementById("mcpValidateResult");
+  let activeStreamController = null;
+  let latestCheckpointRunId = null;
   const chartBox = document.getElementById("chartBox");
   const artifactView = document.getElementById("artifactView");
   const citationView = document.getElementById("citationView");
@@ -262,6 +273,9 @@
       opt.textContent = p.display_name;
       principalSelect.appendChild(opt);
     }
+    if (guardrailModeSelect && data.default_guardrail_mode) {
+      guardrailModeSelect.value = data.default_guardrail_mode;
+    }
     await acquireSession(principalSelect.value);
   }
 
@@ -331,41 +345,100 @@
   }
 
   document.getElementById("newSessionBtn").addEventListener("click", () => {
+    if (activeStreamController) {
+      activeStreamController.abort();
+      activeStreamController = null;
+    }
     sessionId = "sess_" + Math.random().toString(36).slice(2, 10);
     pendingClarificationId = null;
+    latestCheckpointRunId = null;
     clearChatContextBanner();
     timeline.replaceChildren();
     traceList.replaceChildren();
     artifactView.textContent = "已切换新会话";
     citationView.textContent = "暂无引用";
+    if (checkpointBadge) {
+      checkpointBadge.textContent = "WAL: 0";
+      checkpointBadge.className = "status-pill status-idle";
+    }
+    if (resumeRunBtn) resumeRunBtn.disabled = true;
+    if (traceWaterfall) traceWaterfall.textContent = "完成一次推理或断点续传后自动渲染 OTel Span 耗时瀑布流";
   });
 
-  chatForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const message = messageInput.value.trim();
-    if (!message) return;
-    lastQuestion = message;
-    messageInput.value = "";
-    traceList.replaceChildren();
-    appendUserText(message);
-
-    const payload = {
-      session_id: sessionId,
-      message,
-      mode: modeSelect.value,
-      clarification_id: pendingClarificationId,
-    };
-    if (activeChatGoal) {
-      payload.goal = activeChatGoal;
+  async function refreshCheckpointsAndTraces() {
+    try {
+      const [cpRes, trRes] = await Promise.all([
+        fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}/checkpoints`, { headers: authHeaders() }),
+        fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}/traces`, { headers: authHeaders() }),
+      ]);
+      if (cpRes.ok) {
+        const cpData = await cpRes.json();
+        const cps = cpData.checkpoints || [];
+        if (checkpointBadge) {
+          if (cps.length) {
+            const latest = cps[0];
+            latestCheckpointRunId = latest.run_id || null;
+            checkpointBadge.textContent = `WAL: ${cps.length} (step ${latest.step ?? 0} · ${latest.status || "saved"})`;
+            checkpointBadge.className = "status-pill status-ok";
+          } else {
+            latestCheckpointRunId = null;
+            checkpointBadge.textContent = "WAL: 0";
+            checkpointBadge.className = "status-pill status-idle";
+          }
+        }
+        if (resumeRunBtn) {
+          resumeRunBtn.disabled = cps.length === 0;
+        }
+      }
+      if (trRes.ok && traceWaterfall) {
+        const trData = await trRes.json();
+        renderTraceWaterfall(trData.spans || []);
+      }
+    } catch (_err) {
+      // Non-fatal UI refresh failure
     }
-    pendingClarificationId = null;
+  }
 
-    const resp = await fetch("/api/v1/chat/stream", {
-      method: "POST",
-      headers: authHeaders(),
-      body: JSON.stringify(payload),
+  function renderTraceWaterfall(spans) {
+    if (!traceWaterfall) return;
+    if (!spans || !spans.length) {
+      traceWaterfall.textContent = "当前会话暂无持久化 OTel Span（发起一次问数、归因或断点续传后刷新可见）";
+      return;
+    }
+    const items = spans.slice(-30).map((s, idx) => {
+      const dur = Math.max(0.1, Number(s.duration_ms || 0));
+      const endMs = s.created ? Date.parse(s.created) : idx * 10 + dur;
+      const startMs = Number.isFinite(endMs) ? endMs - dur : idx * 10;
+      return { ...s, dur, startMs, endMs: Number.isFinite(endMs) ? endMs : startMs + dur };
     });
+    const minStart = Math.min(...items.map((i) => i.startMs));
+    const maxEnd = Math.max(...items.map((i) => i.endMs), minStart + 1);
+    const totalSpan = Math.max(1, maxEnd - minStart);
 
+    const header = `<div class="wf-summary"><span>Trace Spans: <strong>${items.length}</strong> · 跨度 <strong>${Math.round(totalSpan)} ms</strong></span><span>Trace ID: <code>${esc((items[items.length - 1].trace_id || "").slice(0, 14))}</code></span></div>`;
+    const rows = items
+      .map((s) => {
+        const leftPct = Math.max(0, Math.min(96, ((s.startMs - minStart) / totalSpan) * 100));
+        const widthPct = Math.max(2, Math.min(100 - leftPct, (s.dur / totalSpan) * 100));
+        const nm = String(s.name || "span");
+        let kind = "";
+        if (s.status && s.status !== "ok") kind = "kind-error";
+        else if (/llm|model|route/i.test(nm)) kind = "kind-llm";
+        else if (/tool|sql|exec/i.test(nm)) kind = "kind-tool";
+        const attrs = s.attributes && typeof s.attributes === "object"
+          ? Object.entries(s.attributes)
+              .filter(([, v]) => v !== null && v !== undefined && v !== "")
+              .slice(0, 4)
+              .map(([k, v]) => `${esc(k)}=${esc(typeof v === "object" ? JSON.stringify(v) : v)}`)
+              .join(" · ")
+          : "";
+        return `<div class="wf-row"><span class="wf-label" title="${esc(nm)}">${esc(nm)}</span><div class="wf-track"><div class="wf-bar ${kind}" style="left:${leftPct.toFixed(1)}%;width:${widthPct.toFixed(1)}%"></div></div><span class="wf-ms">${s.dur.toFixed(1)}ms</span>${attrs ? `<div class="wf-attrs">${attrs}</div>` : ""}</div>`;
+      })
+      .join("");
+    traceWaterfall.innerHTML = header + rows;
+  }
+
+  async function consumeSSEStream(resp) {
     if (!resp.ok || !resp.body) {
       const errJson = await resp.json().catch(() => ({}));
       appendMessage("agent", `<span style="color:#f87171">${esc(errJson.detail || resp.status)}</span>`);
@@ -392,11 +465,21 @@
         const d = evObj.data || {};
 
         if (evName === "route_selected") {
-          appendTrace("ROUTE", `${d.route} (${d.reason})`);
+          appendTrace("ROUTE", `${d.route} (${d.reason || ""})${d.tier ? ` · tier=${d.tier}` : ""}`);
         } else if (evName === "context_retrieved") {
           appendTrace("HYBRID_RAG", `FK-Closed Tables: ${(d.tables_fk_closed || []).join(", ")} | Chunks: ${(d.chunks_fused || []).length}`);
         } else if (evName === "ambiguity_check" && (d.unresolved_terms || []).length) {
           appendTrace("AMBIGUITY_GATE", `Unresolved: ${d.unresolved_terms.join(", ")}`);
+        } else if (evName === "ood_refused") {
+          appendTrace("OOD_REFUSED", `0-Token Refusal: ${d.reason || "out_of_domain"}`);
+          appendMessage("agent", `<strong>🚫 域外拒答（0 Token）：</strong> ${esc(d.message || d.reason || "当前数仓不包含该问题所需数据")}`);
+        } else if (evName === "model_fallback") {
+          appendTrace("FALLBACK", `${d.from_model || ""} -> ${d.to_model || ""} (${d.reason || ""})`);
+        } else if (evName === "checkpoint_resumed") {
+          appendTrace("WAL_RESUME", `Resumed run ${d.run_id || ""} from step ${d.step ?? 0}`);
+        } else if (evName === "cancelled") {
+          appendTrace("CANCELLED", d.reason || "Client cancelled stream");
+          appendMessage("agent", `<span style="color:#fbbf24">⏹ 推理已取消，当前进度已落盘至 WAL Checkpoint，可点击右侧「⏯ 断点续传」恢复。</span>`);
         } else if (evName === "model_step") {
           appendTrace(`STEP_${d.step}`, `Calling tool: ${d.tool}`);
         } else if (evName === "cache_hit") {
@@ -421,7 +504,7 @@
             skillSaveRow.style.display = "flex";
             skillSaveStatus.textContent = "";
           } else {
-            appendMessage("agent", `<strong>查询完成</strong> · 共 ${esc(d.row_count)} 行（缓存命中 ${esc(d.cache_hits || 0)} 次）`);
+            appendMessage("agent", `<strong>查询完成</strong> · 共 ${esc(d.row_count)} 行（缓存命中 ${esc(d.cache_hits || 0)} 次 · 护栏 ${esc(guardrailModeSelect ? guardrailModeSelect.value : "strict")}）`);
             renderChart(d.columns, d.preview);
             artifactView.innerHTML =
               renderTable(d.columns, d.preview) +
@@ -438,6 +521,167 @@
         }
       }
     }
+  }
+
+  async function runStreamRequest(url, payload) {
+    if (activeStreamController) {
+      activeStreamController.abort();
+    }
+    activeStreamController = new AbortController();
+    if (cancelRunBtn) cancelRunBtn.style.display = "inline-block";
+    try {
+      const resp = await fetch(url, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify(payload),
+        signal: activeStreamController.signal,
+      });
+      await consumeSSEStream(resp);
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        appendTrace("SSE_ABORT", "Disconnected upstream stream; checkpoint preserved");
+        appendMessage("agent", `<span style="color:#fbbf24">⏹ 已主动断开 SSE 连接，服务端已同步取消上游推理。可点击「⏯ 断点续传」从 WAL 检查点恢复。</span>`);
+      } else {
+        appendMessage("agent", `<span style="color:#f87171">${esc(err?.message || err)}</span>`);
+      }
+    } finally {
+      activeStreamController = null;
+      if (cancelRunBtn) cancelRunBtn.style.display = "none";
+      await refreshCheckpointsAndTraces();
+    }
+  }
+
+  if (cancelRunBtn) {
+    cancelRunBtn.addEventListener("click", () => {
+      if (activeStreamController) {
+        activeStreamController.abort();
+      }
+    });
+  }
+
+  if (resumeRunBtn) {
+    resumeRunBtn.addEventListener("click", async () => {
+      appendTrace("RESUME_REQ", `POST /api/v1/chat/resume (session=${sessionId})`);
+      const payload = {
+        session_id: sessionId,
+        guardrail_mode: guardrailModeSelect ? guardrailModeSelect.value : "strict",
+      };
+      if (latestCheckpointRunId) payload.run_id = latestCheckpointRunId;
+      await runStreamRequest("/api/v1/chat/resume", payload);
+    });
+  }
+
+  if (refreshTraceBtn) {
+    refreshTraceBtn.addEventListener("click", () => refreshCheckpointsAndTraces());
+  }
+
+  const MCP_PRESETS = {
+    chasm: "SELECT SUM(oi.price) AS gmv\nFROM orders o\nJOIN order_items oi ON o.order_id = oi.order_id\nJOIN order_payments op ON o.order_id = op.order_id",
+    pii: "SELECT customer_id, customer_zip_code_prefix\nFROM customers\nLIMIT 5",
+    cte_bypass: "WITH orders AS (SELECT * FROM orders)\nSELECT COUNT(*) FROM orders",
+    safe: "SELECT c.customer_state, ROUND(SUM(oi.price), 2) AS item_sales\nFROM orders o\nJOIN order_items oi ON o.order_id = oi.order_id\nJOIN customers c ON o.customer_id = c.customer_id\nWHERE o.order_status NOT IN ('canceled', 'unavailable')\nGROUP BY c.customer_state\nORDER BY item_sales DESC\nLIMIT 5",
+  };
+
+  document.querySelectorAll("button[data-mcp-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.getAttribute("data-mcp-preset");
+      if (mcpSqlInput && MCP_PRESETS[key]) {
+        mcpSqlInput.value = MCP_PRESETS[key];
+      }
+    });
+  });
+
+  async function runMcpValidate() {
+    if (!mcpSqlInput || !mcpValidateResult) return;
+    const sql = mcpSqlInput.value.trim();
+    if (!sql) return;
+    const mode = guardrailModeSelect ? guardrailModeSelect.value : "strict";
+    mcpValidateResult.textContent = `正在通过 POST /api/v1/mcp (validate_sql, mode=${mode}) 预检...`;
+    try {
+      const resp = await fetch("/api/v1/mcp", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "ui-validate-" + Date.now(),
+          method: "tools/call",
+          params: {
+            name: "validate_sql",
+            arguments: { sql, mode },
+          },
+        }),
+      });
+      const rpc = await resp.json();
+      const rawTxt = rpc?.result?.content?.[0]?.text;
+      if (!resp.ok || !rawTxt) {
+        mcpValidateResult.innerHTML = `<span class="mcp-badge block">ERROR</span> ${esc(rpc?.error?.message || rpc?.detail || resp.status)}`;
+        return;
+      }
+      const data = JSON.parse(rawTxt);
+      const blocking = data.blocking || [];
+      const warnings = data.warnings || [];
+      let badge = `<span class="mcp-badge pass">PASSED</span>`;
+      if (!data.security_passed) {
+        badge = `<span class="mcp-badge block">SECURITY BLOCKED (不可降级)</span>`;
+      } else if (!data.allowed) {
+        badge = `<span class="mcp-badge block">BLOCKED (${blocking.length})</span>`;
+      } else if (warnings.length) {
+        badge = `<span class="mcp-badge warn">ALLOWED WITH WARNINGS (${warnings.length})</span>`;
+      }
+      const floorNote = data.mode !== mode ? ` <span style="color:var(--warn)">(服务端底线 ${esc(data.mode)} 防降级)</span>` : "";
+      const meta = `<span>mode=<code>${esc(data.mode)}</code>${floorNote} · principal=<code>${esc(data.principal)}</code> · RLS重写=${data.rls_rewritten ? "<strong>是</strong>" : "否"}</span>`;
+      const secBlock = data.security_error
+        ? `<div class="mcp-diag is-block"><strong>[RLS / RBAC 安全红线拦截]</strong> ${esc(data.security_error)}</div>`
+        : "";
+      const diagHtml = [
+        ...blocking.map((b) => {
+          const ln = b.location?.line || b.line;
+          const sc = b.location?.scope || b.scope;
+          const fix = b.suggested_fix || b.repair_hint;
+          return `<div class="mcp-diag is-block"><strong>[BLOCK · ${esc(b.name)}]</strong>${ln ? ` (Line ${esc(ln)}${sc ? ` · ${esc(sc)}` : ""})` : ""}: ${esc(b.message || b.detail || "")}${fix ? `<div class="muted-text">💡 修复建议：${esc(fix)}</div>` : ""}</div>`;
+        }),
+        ...warnings.map((w) => {
+          const ln = w.location?.line || w.line;
+          const sc = w.location?.scope || w.scope;
+          const fix = w.suggested_fix || w.repair_hint;
+          return `<div class="mcp-diag"><strong>[WARN · ${esc(w.name)}]</strong>${ln ? ` (Line ${esc(ln)}${sc ? ` · ${esc(sc)}` : ""})` : ""}: ${esc(w.message || w.detail || "")}${fix ? `<div class="muted-text">💡 修复建议：${esc(fix)}</div>` : ""}</div>`;
+        }),
+      ].join("");
+      const rlsSqlHtml = data.rls_rewritten && data.effective_sql
+        ? `<details style="margin-top:6px"><summary style="cursor:pointer;color:var(--accent)">查看 AST 零拷贝 RLS 重写后 SQL</summary><pre class="sql-box">${esc(data.effective_sql)}</pre></details>`
+        : "";
+      mcpValidateResult.innerHTML = `<div>${badge}${meta}</div>${secBlock}${diagHtml}${rlsSqlHtml}`;
+    } catch (err) {
+      mcpValidateResult.innerHTML = `<span class="mcp-badge block">ERROR</span> ${esc(err?.message || err)}`;
+    }
+  }
+
+  if (mcpValidateBtn) {
+    mcpValidateBtn.addEventListener("click", runMcpValidate);
+  }
+
+  chatForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const message = messageInput.value.trim();
+    if (!message) return;
+    lastQuestion = message;
+    messageInput.value = "";
+    traceList.replaceChildren();
+    appendUserText(message);
+
+    const payload = {
+      session_id: sessionId,
+      message,
+      mode: modeSelect.value,
+      guardrail_mode: guardrailModeSelect ? guardrailModeSelect.value : "strict",
+      clarification_id: pendingClarificationId,
+    };
+    if (activeChatGoal) {
+      payload.goal = activeChatGoal;
+    }
+    pendingClarificationId = null;
+
+    await runStreamRequest("/api/v1/chat/stream", payload);
   });
 
   // ── Ontology & Bidirectional Feishu Sandbox ──
