@@ -2,7 +2,7 @@
 
 面向企业级数据分析场景的 **两级主动型数据 Agent（Two-Stage Proactive Sentinel + Lightweight Business Ontology）** 与 **可验证问数 / 自主二阶归因引擎**。
 
-本项目围绕 AI Agent 应用工程落地的五个核心命题构建，并在物理隔离的防泄漏评测框架下完成 **612 次真实模型消融实验（含首次解封保留集）**：
+本项目围绕 AI Agent 应用工程落地的六个核心命题构建，并在物理隔离的防泄漏评测框架下完成 **内域 Olist 612 例消融实验（含首次解封保留集）** 与 **外部 Spider 2.0-Lite 398 表检索 + Local SQLite 全量 135/135 端到端评测**：
 
 1. **对标标杆级 Data Agent 的两级主动看护 + 常驻数字员工协同（v0.4 Proactive Sentinel & Feishu Bot）**
    - **动态水位与局部暗雷主动发现**（[`src/chatbi/proactive/watermark.py`](src/chatbi/proactive/watermark.py)）：支持动态锚定数仓最新完整分区水位（`rolling_mom` / `rolling_7d_wow` / `mtd_vs_prev`）、历史序列自适应 **Z-Score 基线**，以及大盘平稳时的 **子空间暗雷扫描（Subspace Spotlight，识别被正负抵消掩盖的区域/类目骤降）**；
@@ -20,7 +20,7 @@
 6. **v0.5 生产级工程化、MCP 生态标准与任务级多模型路由**
    - **可靠性与可观测性**（[`src/chatbi/observability.py`](src/chatbi/observability.py) / [`src/chatbi/engine/storage.py`](src/chatbi/engine/storage.py)）：SQLite WAL 每步持久化 Checkpoint（支持 `POST /api/v1/chat/resume` 崩溃/取消后无损断点续传）、查询类工具幂等、SSE 断连主动取消上游推理、OpenTelemetry 兼容 Span 追踪与 Prometheus `GET /api/v1/metrics`；
    - **标准 MCP Server（Drop-in 查数防火墙）& 跨模型分层路由**（[`src/chatbi/mcp_server.py`](src/chatbi/mcp_server.py) / [`src/chatbi/model_router.py`](src/chatbi/model_router.py) / [`src/chatbi/orchestration/router.py`](src/chatbi/orchestration/router.py)）：提供 JSON-RPC 2.0 MCP 服务（`POST /api/v1/mcp` + stdio），支持独立 `validate_sql` 干跑预检与 `execute_readonly_sql`（内置 `observe / standard / strict` 三档语义护栏灰度、作用域/行号级定位与改写建议、且 RLS/RBAC 安全红线永不降级），外部 Agent（Claude Desktop / Cursor / LangGraph）可一行配置复用校验层而不接管其 Prompt；基于 `ModelCapabilityCatalog` + Pydantic 判别联合校验实现阿里云百炼/DeepSeek 多模型接入，并支持 Layer-1 结构规则 + Layer-2 `qwen-flash` 1–5 级语义评分（`CHATBI_ROUTER_THRESHOLD`）+ Layer-3 整轮干净重跑兜底；
-   - **零 Token OOD 拒答与 Spider 2.0-Lite 398 表扩展性验证**：前置 `QuerySlotProfile` 识别域外无数据指标并 0 Token Grounding 拒答；在 **Spider 2.0-Lite 28 库 398 张真实企业表**上接入百炼 `text-embedding-v3`，将 24k Token 全量 DDL 压缩至 `716` Token（−97.0%）的同时把表级召回从离线 Hash 的 `57.4%` 提升至 **`88.2%`**（全表集召回 `33.3% → 76.2%`）。
+   - **零 Token OOD 拒答、后置合理性审计与 Spider 2.0-Lite 外部全量验证**（[`src/chatbi/guardrails/sanity.py`](src/chatbi/guardrails/sanity.py) / [`src/chatbi/ontology/bootstrapper.py`](src/chatbi/ontology/bootstrapper.py)）：前置 `QuerySlotProfile` 识别域外无数据指标并 0-Token Grounding 拒答；引入脱敏 Schema 枚举画像、0-Token **Sanity Rejection Gate**、双水位线 Tool Masking 及零泄漏 **Verifiable RSI**（Push vs Pull 消融）；在 **Spider 2.0-Lite 398 张真实企业表**上将 24k DDL 压缩至 `716` Token（−97.0%）并将全表集召回从 `33.3%` 提升至 **`76.2%`**，在 **Local SQLite 完整 135/135 题（30 库 432 表，Pass@1 零泄漏）** 达到 **`90/135 (66.7%)` Official EX / `78/135 (57.8%)` Strict EX**（思考模式配对增益 **+9.7 pp**, $p=0.0072$，成本仅 +3.9%）。
 
 ---
 
@@ -88,7 +88,20 @@ flowchart TD
 | **`holdout` 16 题** (10 异动 / 8 非稀疏) | `fixed_drilldown` (固定全维平铺) | 16/16 (100%) | 6.60 | 10 / 10 (100%) | 0 / 8 (0.0%) | 0 / 10 | 1,503 |
 | **`holdout` 16 题** (10 异动 / 8 非稀疏) | **`autonomous` (假设驱动自主下钻)** | **16/16 (100%)** | **6.10** | **10 / 10 (100%)** | **5 / 8 (62.5%)** | **10 / 10 (100%)** | **23,195** |
 
-详细误差剖析（含 `OL037`/`OL077` 边界与二阶归因方向性差异）见 [`docs/EVALUATION.md`](docs/EVALUATION.md)，架构取舍见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
+### Exp-3：外部百表级基准 Spider 2.0-Lite（398 表检索 & Local SQLite 全量 135/135）与跨模型分层实测
+
+为验证系统在“数百张真实表 + 无治理脏库 + 跨模型切换”下的真实泛化能力，接入公开工业基准 **Spider 2.0-Lite**（对齐官方 328 个多等价答案 CSV，零人工口径泄漏）与阿里云百炼多模型配对评测：
+
+| 评测任务与配置 | 核心指标（Official / Recall） | 严格指标 / 对比增益 | 效率与成本 |
+| :--- | :---: | :---: | :--- |
+| **Spider 2.0-Lite 398 表联邦检索** (`text-embedding-v3`) | 表召回 **`88.2%`**（离线 Hash 57.4%） | 全表集召回 **`76.2%`**（+42.9 pp） | 24,003 → **`716` Token (−97.0%)** |
+| **Spider 2.0-Lite Local-135** (`qwen4-max` · `v1` 关闭思考) | `77 / 135 (57.0%)` | Strict `62 / 135 (45.9%)` | 均 `5.13` 步 · `17.81s` · `¥6.92` |
+| **Spider 2.0-Lite Local-135** (**`qwen4-max` · `v1` 流式思考**) | **`90 / 135 (66.7%)`** (**+9.7 pp**, $p=0.0072$) | Strict **`78 / 135 (57.8%)`** (**+11.9 pp**, $p=0.0037$) | 均 **`4.33` 步** · `23.18s` · **`¥7.19` (+3.9%)** · `99.3%` 可执行 |
+| **Olist `medium-19` 跨模型护栏升级** (`qwen-plus` 改造前→后) | `42.1% →` **`57.9%` (+15.8 pp)** | 解除 `output_locked` 死锁 + Sanity Gate | 均耗时 **−38.5%** · 成本 **−25.0%** · 0 超时 |
+
+*(另完成 5 组 Verifiable RSI 离线语义构建与 Push vs Pull 严格消融：Pull 模式较 Push 降低单步上下文负载 **−20.1%** 且 0 退化，并反向实证离线物理库无法替代受治理的 Business Ontology 业务口径。)*
+
+详细误差剖析（含 `OL037`/`OL077` 边界、二阶归因方向性差异、Push vs Pull 消融与 135 题按库拆解）见 [`docs/EVALUATION.md`](docs/EVALUATION.md)，架构取舍见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)，面试复盘故事见 [`docs/INTERVIEW_STORIES.md`](docs/INTERVIEW_STORIES.md)。
 
 ---
 
@@ -136,29 +149,36 @@ PYTHONPATH=src .venv/bin/python scripts/audit_d6_root_cause.py --database var/ol
 ```text
 ├── assets/
 │   ├── knowledge/                  # 跨源 Markdown 经营规则手册与大区 CSV 映射表
-│   └── semantics/                  # 声明式指标契约、外键粒度图 (schema_graph) 与四层业务本体 (business_ontology.yaml)
+│   └── semantics/                  # 指标契约、外键粒度图、四层业务本体与模型能力目录 (model_catalog.yaml)
 ├── docs/
 │   ├── ARCHITECTURE.md             # 核心架构设计与工程权衡
-│   ├── EVALUATION.md               # 612 案例消融实验、根因召回审计与误差分析
-│   └── INTERVIEW_NOTES.md          # 简历项目要点提炼与高频技术深挖 Q&A
+│   ├── EVALUATION.md               # 内域 612 例消融、Spider 2.0-Lite 135/135 全量评测与误差分析
+│   ├── INTERVIEW_STORIES.md        # 8 个踩坑实战故事、高频追问与简历文案模板
+│   └── INTERVIEW_NOTES.md          # 核心技术深挖 Q&A
 ├── evaluation/
 │   ├── frozen/v1/                  # 冻结问数基准 (dev 48 / test 30) 与 SHA-256 清单
 │   ├── investigation/v2/           # 冻结异动归因基准 (dev 32 / holdout 16)
-│   └── results/                    # 归档实验汇总、检索消融与 Oracle 根因审计结果
+│   └── results/                    # 归档实验汇总、多模型路由、Spider 2.0-Lite 135 题与 RSI 消融结果
 ├── scripts/
 │   ├── seed_demo.py                # 零外部依赖 1 秒生成仿真 Olist DuckDB 数仓
-│   ├── eval_retrieval.py           # 检索召回率与外键图连通率消融脚本
+│   ├── eval_retrieval.py           # 内域检索召回率与外键图连通率消融脚本
+│   ├── eval_spider2_lite.py        # Spider 2.0-Lite 398 表检索消融脚本（含 sqlite_master 补抽）
+│   ├── eval_spider2_e2e.py         # Spider 2.0-Lite Local-135 官方多答案 CSV 端到端评测脚本
+│   ├── eval_model_routing.py       # 跨模型分层配对与复杂度路由评测脚本
 │   └── audit_d6_root_cause.py      # 异动归因一阶/二阶根因命中率 Oracle 审计脚本
 ├── src/
 │   ├── chatbi/                     # 产品核心引擎（严禁导入任何评测模块）
-│   │   ├── api/                    # FastAPI SSE 流、scrypt + HMAC 认证、CSP 与防投毒门控
-│   │   ├── context/                # 中英分词 BM25、向量检索/缓存、RRF 融合与外键最短路径闭包
-│   │   ├── engine/                 # DuckDB/PG 执行器、零拷贝 AST RLS、Column RBAC、SQLite WAL 仓库
-│   │   ├── guardrails/             # 语义编译器、1:N Chasm Trap AST 检查器与交付契约
-│   │   ├── notifications/          # 可插拔通知中心与飞书自定义机器人 HMAC 交互卡片
-│   │   ├── ontology/               # 四层轻量业务本体模型
-│   │   ├── orchestration/          # 双速路由器、歧义门控、手写 ReAct / 五节点 Workflow / 假设归因循环 / Skill 重放
-│   │   └── proactive/              # 常驻主动看护守护器与确定性本体归因引擎
+│   │   ├── api/                    # FastAPI SSE 流、Checkpoint Resume、/metrics、/mcp、scrypt + HMAC 认证
+│   │   ├── context/                # 中英分词 BM25、分批稠密向量/缓存、RRF 融合与外键最短路径闭包
+│   │   ├── engine/                 # DuckDB/PG 执行器、脱敏画像、零拷贝 AST RLS、Column RBAC、SQLite WAL
+│   │   ├── guardrails/             # 语义编译器、三档 AST 护栏 (sql_ast.py)、后置审计 (sanity.py) 与交付契约
+│   │   ├── mcp_server.py           # 标准 JSON-RPC 2.0 MCP Server（含 validate_sql 干跑防火墙）
+│   │   ├── model_router.py         # 多模型能力目录、Pydantic 判别联合校验与熔断路由
+│   │   ├── observability.py        # OpenTelemetry 兼容 Trace Span 与 Prometheus 指标注册表
+│   │   ├── notifications/          # 可插拔通知中心与飞书双向交互卡片 / WebSocket
+│   │   ├── ontology/               # 四层业务本体模型与 Verifiable RSI 自动构建器 (bootstrapper.py)
+│   │   ├── orchestration/          # 3 层复杂度路由、OOD/歧义门控、可控 ReAct (Tool Masking) / 假设归因 / Skill
+│   │   └── proactive/              # 两级主动看护、子空间暗雷扫描与多模态深度研究
 │   └── chatbi_eval/                # 进程隔离评测器、二分图表对齐判分与统计置信区间
-└── tests/                          # 单元、架构隔离、多租户 RLS/RBAC 红队绕过与端到端测试
+└── tests/                          # 63 项离线测试：架构隔离、AST 红队、MCP/护栏灰度、断点续传、路由与 RSI
 ```
