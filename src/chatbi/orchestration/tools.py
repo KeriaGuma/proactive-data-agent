@@ -50,6 +50,11 @@ class Empty(Strict):
     pass
 
 
+class InspectSchemaArgs(Strict):
+    table: str | None = Field(default=None, description="可选：仅按需拉取单张表的字段结构与枚举画像（动态补表兜底）。")
+    tables: list[str] | None = Field(default=None, description="可选：仅按需拉取指定多张表的字段结构与枚举画像。")
+
+
 class Lookup(Strict):
     structured: bool = True
 
@@ -144,7 +149,7 @@ SPECS = {
         Compare,
         "对两个同口径同维度的完整单期可加指标结果计算差额与贡献率。",
     ),
-    "inspect_schema": (Empty, "读取数据库授权表与字段结构。"),
+    "inspect_schema": (InspectSchemaArgs, "读取数据库授权表与字段结构；可传 table/tables 按需动态补表。"),
     "lookup_semantics": (Lookup, "读取完整语义目录与指标定义。"),
     "finalize_analysis": (
         Finalize,
@@ -366,9 +371,27 @@ class Tools:
                 setattr(obj, field_name, self.catalog.normalize(val))
 
         if name == "inspect_schema":
+            full_cols = self.db.schema()
+            requested: list[str] = []
+            if obj.table:
+                requested.append(obj.table)
+            if obj.tables:
+                requested.extend(obj.tables)
+            if requested:
+                req_low = {t.lower() for t in requested}
+                matched_cols = [c for c in full_cols if str(c.get("table", "")).lower() in req_low]
+                avail_tables = sorted({str(c["table"]) for c in full_cols})
+                all_profiles = self.db.profile_schema()
+                matched_profiles = {t: p for t, p in all_profiles.items() if t.lower() in req_low}
+                return {
+                    "dialect": self.db.dialect,
+                    "columns": matched_cols,
+                    "value_profiles": matched_profiles,
+                    "available_tables": avail_tables,
+                }
             return {
                 "dialect": self.db.dialect,
-                "columns": self.db.schema(),
+                "columns": full_cols,
                 "value_profiles": self.db.profile_schema(),
             }
         if name == "lookup_semantics":

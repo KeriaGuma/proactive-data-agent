@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
+import time
+import urllib.request
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from chatbi.context.bm25 import BM25Index
 from chatbi.context.embeddings import CachedEmbedder, Embedder, FeatureHashEmbedder, cosine_similarity
@@ -347,4 +351,311 @@ class HybridRetriever:
                 "chunks_fused": [cid for cid, _ in c_fused],
                 "few_shots_fused": [fid for fid, _ in f_fused],
             },
+        )
+
+
+class Reranker(Protocol):
+    reranker_id: str
+
+    def rerank(self, query: str, documents: list[str], *, top_n: int = 10) -> list[tuple[int, float]]: ...
+
+
+class NoOpReranker:
+    """Offline fallback reranker that preserves first-stage fused ordering."""
+
+    reranker_id = "noop"
+
+    def rerank(self, query: str, documents: list[str], *, top_n: int = 10) -> list[tuple[int, float]]:
+        n = min(len(documents), max(1, top_n))
+        return [(i, 1.0 / (i + 1)) for i in range(n)]
+
+
+class BailianReranker:
+    """Alibaba Bailian (DashScope) Cross-Encoder Reranker (e.g., gte-rerank-v2) with retry & graceful fallback."""
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        model: str = "gte-rerank-v2",
+        endpoint: str = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank",
+        timeout: float = 20.0,
+        retries: int = 2,
+    ):
+        self.api_key = api_key
+        self.model = model
+        self.endpoint = endpoint
+        self.timeout = timeout
+        self.retries = retries
+        self.reranker_id = f"bailian:{model}"
+
+    @classmethod
+    def from_env(cls) -> BailianReranker | None:
+        key = (
+            os.getenv("CHATBI_RERANK_API_KEY")
+            or os.getenv("DASHSCOPE_API_KEY")
+            or os.getenv("CHATBI_API_KEY")
+            or os.getenv("ENTERPRISE_LLM_API_KEY")
+            or ""
+        ).strip()
+        if not key:
+            return None
+        model = (os.getenv("CHATBI_RERANK_MODEL") or "gte-rerank-v2").strip()
+        endpoint = (
+            os.getenv("CHATBI_RERANK_ENDPOINT")
+            or "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
+        ).strip()
+        return cls(api_key=key, model=model, endpoint=endpoint)
+
+    def rerank(self, query: str, documents: list[str], *, top_n: int = 10) -> list[tuple[int, float]]:
+        if not documents:
+            return []
+        capped_n = min(len(documents), max(1, top_n))
+        payload = json.dumps(
+            {
+                "model": self.model,
+                "input": {"query": query[:1500], "documents": [d[:1500] for d in documents]},
+                "parameters": {"top_n": capped_n, "return_documents": False},
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        last_err: Exception | None = None
+        for attempt in range(self.retries + 1):
+            try:
+                req = urllib.request.Request(
+                    self.endpoint,
+                    data=payload,
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Content-Type": "application/json",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                results = ((body.get("output") or {}).get("results")) or []
+                ranked = [
+                    (int(r["index"]), float(r.get("relevance_score", 0.0)))
+                    for r in results
+                    if isinstance(r.get("index"), int) and 0 <= int(r["index"]) < len(documents)
+                ]
+                ranked.sort(key=lambda x: (-x[1], x[0]))
+                if ranked:
+                    return ranked[:capped_n]
+            except Exception as exc:
+                last_err = exc
+                if attempt < self.retries:
+                    time.sleep(0.6 * (attempt + 1))
+        # Graceful degradation: preserve first-stage fused ordering rather than failing the query
+        _ = last_err
+        return [(i, 1.0 / (i + 1)) for i in range(capped_n)]
+
+
+def enrich_schema_graph_with_rsi(
+    schema_graph: dict[str, Any],
+    rsi_docs: dict[str, dict[str, Any]],
+    *,
+    federated: bool = True,
+) -> dict[str, Any]:
+    """Return a copy of schema_graph enriched with empirically verified RSI implicit FKs, composite joins & enum hints.
+
+    Strictly zero-leakage: only uses database-grounded auto_semantics artifacts (never questions or gold SQLs).
+    """
+    orig_entities = schema_graph.get("entities", {})
+    entities: dict[str, dict[str, Any]] = {
+        tid: {
+            **meta,
+            "foreign_keys": list(meta.get("foreign_keys", [])),
+            "semantic_hints": list(meta.get("semantic_hints", [])),
+        }
+        for tid, meta in orig_entities.items()
+    }
+    rsi_by_lower = {k.lower(): v for k, v in rsi_docs.items()}
+
+    for tid, meta in entities.items():
+        db_name = str(meta.get("db", "") or "")
+        doc = rsi_docs.get(db_name) or rsi_by_lower.get(db_name.lower())
+        if not doc:
+            continue
+        sem_ents = doc.get("entities") or {}
+        sem_by_lower = {k.lower(): v for k, v in sem_ents.items()}
+        tname = str(meta.get("table", tid))
+        sem_ent = sem_ents.get(tname) or sem_by_lower.get(tname.lower())
+        if not sem_ent:
+            continue
+
+        existing_tgts = {str(fk.get("target_table", "")).lower() for fk in meta["foreign_keys"]}
+        fk_names: list[str] = []
+        for fk in sem_ent.get("foreign_keys") or []:
+            tgt_raw = str(fk.get("target_table", "")).strip()
+            if not tgt_raw:
+                continue
+            tgt_id = f"{db_name}.{tgt_raw}".lower() if federated and db_name else tgt_raw.lower()
+            if tgt_id in entities and tgt_id not in existing_tgts:
+                meta["foreign_keys"].append({"target_table": tgt_id})
+                existing_tgts.add(tgt_id)
+                fk_names.append(tgt_raw)
+
+        # Grounded semantic hints: verified join neighbors + non-PII low-cardinality enum values
+        hints = list(meta["semantic_hints"])
+        if sem_ent.get("business_summary"):
+            hints.append(str(sem_ent["business_summary"])[:120])
+        if fk_names:
+            hints.append("joins:" + ",".join(fk_names[:6]))
+        top_enums = sem_ent.get("top_enums") or {}
+        if top_enums:
+            enum_toks = [f"{col}={'|'.join(str(v).split('(')[0] for v in vals[:4])}" for col, vals in list(top_enums.items())[:4]]
+            hints.append("enums:" + ";".join(enum_toks))
+        meta["semantic_hints"] = hints
+
+    # Also merge verified multi-column composite joins into the FK adjacency graph
+    for db_name, doc in rsi_docs.items():
+        for cj in doc.get("composite_joins") or []:
+            lt_raw = str(cj.get("left_table", "")).strip()
+            rt_raw = str(cj.get("right_table", "")).strip()
+            if not (lt_raw and rt_raw):
+                continue
+            lt_id = f"{db_name}.{lt_raw}".lower() if federated else lt_raw.lower()
+            rt_id = f"{db_name}.{rt_raw}".lower() if federated else rt_raw.lower()
+            if lt_id in entities and rt_id in entities:
+                existing_tgts = {str(fk.get("target_table", "")).lower() for fk in entities[lt_id]["foreign_keys"]}
+                if rt_id not in existing_tgts:
+                    entities[lt_id]["foreign_keys"].append({"target_table": rt_id})
+
+    return {"entities": entities}
+
+
+@dataclass
+class HierarchicalRetrievalResult:
+    selected_tables: list[str]
+    routed_domains: list[str]
+    coarse_candidates: list[str]
+    reranked_tables: list[str]
+    fk_bridges_added: list[str]
+    reranker_id: str
+
+
+class HierarchicalTableRetriever:
+    """Production 3-layer enterprise table retriever:
+    Layer 1: Hierarchical Domain/DB Router (eliminates cross-domain same-name table collisions).
+    Layer 2: Wide Coarse Hybrid Recall (BM25 + Dense Vector RRF, Top-25~30) -> Cross-Encoder Rerank.
+    Layer 3: Verified Implicit FK Graph Closure (adds bounded shortest-path join bridges).
+    """
+
+    def __init__(
+        self,
+        schema_graph: dict[str, Any],
+        *,
+        embedder: Embedder | None = None,
+        reranker: Reranker | None = None,
+    ):
+        self.schema_graph = schema_graph
+        self.entities: dict[str, dict[str, Any]] = schema_graph.get("entities", {})
+        self.embedder: Embedder = embedder or FeatureHashEmbedder(dim=256)
+        self.reranker: Reranker = reranker or NoOpReranker()
+
+        # Build domain/DB cards and table cards
+        self.domain_to_tables: dict[str, list[str]] = {}
+        self.table_ids: list[str] = []
+        self.table_docs: dict[str, str] = {}
+        table_doc_list: list[str] = []
+
+        for tid, meta in self.entities.items():
+            dom = str(meta.get("db") or meta.get("domain") or "default").lower()
+            self.domain_to_tables.setdefault(dom, []).append(tid)
+            hints = " ".join(meta.get("semantic_hints") or [])
+            doc = f"{meta.get('db', '')} {meta.get('table', tid)} {' '.join(meta.get('columns', []))} {hints}".strip()
+            self.table_ids.append(tid)
+            self.table_docs[tid] = doc
+            table_doc_list.append(doc)
+
+        self.table_bm25 = BM25Index(self.table_ids, table_doc_list)
+        self.table_vecs = self.embedder.embed(table_doc_list) if table_doc_list else []
+        self.table_vec_map = dict(zip(self.table_ids, self.table_vecs))
+
+        # Domain-level index (for Layer-1 hierarchical routing)
+        self.domain_ids = sorted(self.domain_to_tables.keys())
+        domain_docs: list[str] = []
+        for dom in self.domain_ids:
+            tids = self.domain_to_tables[dom]
+            db_disp = str(self.entities[tids[0]].get("db") or dom)
+            tbl_names = [str(self.entities[t].get("table", t)) for t in tids]
+            key_cols = []
+            for t in tids[:18]:
+                key_cols.extend(self.entities[t].get("columns", [])[:6])
+            domain_docs.append(f"database {db_disp} tables {' '.join(tbl_names)} columns {' '.join(key_cols[:80])}")
+        self.domain_bm25 = BM25Index(self.domain_ids, domain_docs)
+        self.domain_vecs = self.embedder.embed(domain_docs) if domain_docs else []
+
+    def route_domains(self, query: str, q_vec: list[float] | None = None, *, top_domains: int = 2) -> list[str]:
+        if len(self.domain_ids) <= top_domains:
+            return list(self.domain_ids)
+        qv = q_vec if q_vec is not None else self.embedder.embed([query])[0]
+        lex = self.domain_bm25.search(query, top_k=max(top_domains * 3, 6))
+        dense = sorted(
+            [(did, cosine_similarity(qv, dv)) for did, dv in zip(self.domain_ids, self.domain_vecs)],
+            key=lambda x: (-x[1], x[0]),
+        )[: max(top_domains * 3, 6)]
+        fused = reciprocal_rank_fusion([lex, dense], top_k=top_domains)
+        return [did for did, _ in fused]
+
+    def retrieve(
+        self,
+        query: str,
+        *,
+        top_domains: int = 2,
+        coarse_k: int = 25,
+        top_k: int = 10,
+        use_domain_routing: bool = True,
+        use_reranker: bool = True,
+        use_fk_closure: bool = True,
+        max_fk_bridges: int = 4,
+    ) -> HierarchicalRetrievalResult:
+        qv = self.embedder.embed([query])[0]
+
+        # Layer 1: Hierarchical Domain/DB Routing
+        if use_domain_routing and len(self.domain_ids) > top_domains:
+            routed_domains = self.route_domains(query, q_vec=qv, top_domains=top_domains)
+            candidate_pool: list[str] = []
+            for dom in routed_domains:
+                candidate_pool.extend(self.domain_to_tables.get(dom, []))
+        else:
+            routed_domains = list(self.domain_ids)
+            candidate_pool = list(self.table_ids)
+
+        if not candidate_pool:
+            candidate_pool = list(self.table_ids)
+
+        # Layer 2a: Wide Coarse Hybrid Recall (BM25 + Dense Vector RRF) within candidate pool
+        pool_set = set(candidate_pool)
+        lex_all = [(tid, sc) for tid, sc in self.table_bm25.search(query, top_k=max(coarse_k * 3, 60)) if tid in pool_set][: coarse_k * 2]
+        dense_all = sorted(
+            [(tid, cosine_similarity(qv, self.table_vec_map[tid])) for tid in candidate_pool],
+            key=lambda x: (-x[1], x[0]),
+        )[: coarse_k * 2]
+        coarse_fused = [tid for tid, _ in reciprocal_rank_fusion([lex_all, dense_all], top_k=min(coarse_k, len(candidate_pool)))]
+
+        # Layer 2b: Cross-Encoder Neural Rerank (e.g., Bailian gte-rerank-v2)
+        if use_reranker and len(coarse_fused) > top_k and self.reranker.reranker_id != "noop":
+            cand_docs = [self.table_docs[tid] for tid in coarse_fused]
+            reranked_idx = self.reranker.rerank(query, cand_docs, top_n=top_k)
+            reranked_tables = [coarse_fused[i] for i, _ in reranked_idx]
+        else:
+            reranked_tables = coarse_fused[:top_k]
+
+        # Layer 3: Verified Implicit FK Graph Closure (bounded shortest-path bridge tables)
+        if use_fk_closure:
+            closed = expand_fk_closure(reranked_tables, self.schema_graph)
+            bridges = [t for t in closed if t not in reranked_tables][:max_fk_bridges]
+            selected = list(reranked_tables) + bridges
+        else:
+            bridges = []
+            selected = list(reranked_tables)
+
+        return HierarchicalRetrievalResult(
+            selected_tables=selected,
+            routed_domains=routed_domains,
+            coarse_candidates=coarse_fused,
+            reranked_tables=reranked_tables,
+            fk_bridges_added=bridges,
+            reranker_id=self.reranker.reranker_id if use_reranker else "disabled",
         )

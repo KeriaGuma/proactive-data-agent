@@ -20,7 +20,7 @@
 6. **v0.5 生产级工程化、MCP 生态标准与任务级多模型路由**
    - **可靠性与可观测性**（[`src/chatbi/observability.py`](src/chatbi/observability.py) / [`src/chatbi/engine/storage.py`](src/chatbi/engine/storage.py)）：SQLite WAL 每步持久化 Checkpoint（支持 `POST /api/v1/chat/resume` 崩溃/取消后无损断点续传）、查询类工具幂等、SSE 断连主动取消上游推理、OpenTelemetry 兼容 Span 追踪与 Prometheus `GET /api/v1/metrics`；
    - **标准 MCP Server（Drop-in 查数防火墙）& 跨模型分层路由**（[`src/chatbi/mcp_server.py`](src/chatbi/mcp_server.py) / [`src/chatbi/model_router.py`](src/chatbi/model_router.py) / [`src/chatbi/orchestration/router.py`](src/chatbi/orchestration/router.py)）：提供 JSON-RPC 2.0 MCP 服务（`POST /api/v1/mcp` + stdio），支持独立 `validate_sql` 干跑预检与 `execute_readonly_sql`（内置 `observe / standard / strict` 三档语义护栏灰度、作用域/行号级定位与改写建议、且 RLS/RBAC 安全红线永不降级），外部 Agent（Claude Desktop / Cursor / LangGraph）可一行配置复用校验层而不接管其 Prompt；基于 `ModelCapabilityCatalog` + Pydantic 判别联合校验实现阿里云百炼/DeepSeek 多模型接入，并支持 Layer-1 结构规则 + Layer-2 `qwen-flash` 1–5 级语义评分（`CHATBI_ROUTER_THRESHOLD`）+ Layer-3 整轮干净重跑兜底；
-   - **零 Token OOD 拒答、后置合理性审计与 Spider 2.0-Lite 外部全量验证**（[`src/chatbi/guardrails/sanity.py`](src/chatbi/guardrails/sanity.py) / [`src/chatbi/ontology/bootstrapper.py`](src/chatbi/ontology/bootstrapper.py)）：前置 `QuerySlotProfile` 识别域外无数据指标并 0-Token Grounding 拒答；引入脱敏 Schema 枚举画像、0-Token **Sanity Rejection Gate**、双水位线 Tool Masking 及零泄漏 **Verifiable RSI**（Push vs Pull 消融）；在 **Spider 2.0-Lite 398 张真实企业表**上将 24k DDL 压缩至 `716` Token（−97.0%）并将全表集召回从 `33.3%` 提升至 **`76.2%`**，在 **Local SQLite 完整 135/135 题（30 库 432 表，Pass@1 零泄漏）** 达到 **`90/135 (66.7%)` Official EX / `78/135 (57.8%)` Strict EX**（思考模式配对增益 **+9.7 pp**, $p=0.0072$，成本仅 +3.9%）。
+   - **零 Token OOD 拒答、四层百表级检索与 Spider 2.0-Lite 外部全量验证**（[`src/chatbi/context/hybrid_rag.py`](src/chatbi/context/hybrid_rag.py) / [`src/chatbi/guardrails/sanity.py`](src/chatbi/guardrails/sanity.py) / [`src/chatbi/ontology/bootstrapper.py`](src/chatbi/ontology/bootstrapper.py)）：前置 `QuerySlotProfile` 识别域外无数据指标并 0-Token 拒答；构建 **L1 层级域路由 + L2 宽粗排与 `gte-rerank-v2` 精排 + L3 RSI 隐式外键图闭包 + L4 `inspect_schema(table=...)` 动态补表**，在 **Spider 2.0-Lite 30 库 432 张真实表**上将 27k DDL 压缩至 **`721` Token（−97.4%）**的同时把全表集召回从平铺基线 `66.7%` 推升至 **`87.5%`（单表召回 `90.5%–91.9%`）**；并在 **Local SQLite 完整 135/135 题（Pass@1 零泄漏）** 达到 **`90/135 (66.7%)` Official EX / `78/135 (57.8%)` Strict EX**（思考模式配对增益 **+9.7 pp**, $p=0.0072$，成本仅 +3.9%）。
 
 ---
 
@@ -94,7 +94,7 @@ flowchart TD
 
 | 评测任务与配置 | 核心指标（Official / Recall） | 严格指标 / 对比增益 | 效率与成本 |
 | :--- | :---: | :---: | :--- |
-| **Spider 2.0-Lite 398 表联邦检索** (`text-embedding-v3`) | 表召回 **`88.2%`**（离线 Hash 57.4%） | 全表集召回 **`76.2%`**（+42.9 pp） | 24,003 → **`716` Token (−97.0%)** |
+| **Spider 2.0-Lite 432 表四层分层检索** (`text-embedding-v3` + `gte-rerank-v2` + RSI FK) | 表召回 **`90.5%–91.9%`**（平铺基线 79.7%） | 全表集召回 **`87.5% (21/24)`**（**+20.8 pp**） | 27,255 → **`721` Token (−97.4%)** |
 | **Spider 2.0-Lite Local-135** (`qwen4-max` · `v1` 关闭思考) | `77 / 135 (57.0%)` | Strict `62 / 135 (45.9%)` | 均 `5.13` 步 · `17.81s` · `¥6.92` |
 | **Spider 2.0-Lite Local-135** (**`qwen4-max` · `v1` 流式思考**) | **`90 / 135 (66.7%)`** (**+9.7 pp**, $p=0.0072$) | Strict **`78 / 135 (57.8%)`** (**+11.9 pp**, $p=0.0037$) | 均 **`4.33` 步** · `23.18s` · **`¥7.19` (+3.9%)** · `99.3%` 可执行 |
 | **Olist `medium-19` 跨模型护栏升级** (`qwen-plus` 改造前→后) | `42.1% →` **`57.9%` (+15.8 pp)** | 解除 `output_locked` 死锁 + Sanity Gate | 均耗时 **−38.5%** · 成本 **−25.0%** · 0 超时 |

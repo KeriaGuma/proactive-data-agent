@@ -88,6 +88,20 @@
 
 *(另附 209 表合成噪声压测 [`schema-scaling-summary.json`](../evaluation/results/schema-scaling-summary.json)：全量 Schema 从 `970` 膨胀至 `18,224` Token，而 Hybrid RAG + FK 闭包恒定维持 `935` Token（−94.9%），召回零衰减。)*
 
+**进一步四层生产级检索升级消融（全量 30 库 432 张真实表，全量 DDL `27,255` Token，[`spider2-lite-hierarchical-retrieval-summary.json`](../evaluation/results/spider2-lite-hierarchical-retrieval-summary.json)）**：
+
+针对一阶段平铺 Top-10 存在跨库同名表竞争（多个库均有 `customers`/`orders`）与 6–8 表多跳缺物理外键的问题，在 [`src/chatbi/context/hybrid_rag.py`](../src/chatbi/context/hybrid_rag.py) 落地 **L1 层级域路由（`HierarchicalTableRetriever`）→ L2 宽粗排（Top-25）+ 百炼交叉编码器 `gte-rerank-v2` 精排 → L3 RSI 实证隐式外键图闭包 → L4 运行时 `inspect_schema(table=...)` 动态补表**：
+
+| 检索层递进（432 张真实表 / 30 库） | 域命中率 | 单表召回 (Table Recall) | 全表集召回 (Full Table-Set) | 平均 Token（原 27,255） | 压缩比 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `flat_hybrid_top10` (原平铺基线) | — | 79.7% (59/74) | `66.7% (16/24)` | 794 | −97.1% |
+| `+ L1` 层级域路由 (`top_domains=2`) | 95.8% | 83.8% (62/74) | `75.0% (18/24)` (+8.3 pp) | 782 | −97.1% |
+| `+ L2` 宽粗排 + `gte-rerank-v2` 精排 | 95.8% | 86.5% (64/74) | `83.3% (20/24)` (+16.6 pp) | **698** | **−97.4%** |
+| **`+ L3` RSI 隐式外键图闭包 (`Top-10`)** | **95.8%** | **90.5% (67/74)** | **`87.5% (21/24)` (+20.8 pp)** | **721** | **−97.4%** |
+| **`+ L3` RSI 隐式外键图闭包 (`Top-12`)** | **95.8%** | **91.9% (68/74)** | **`87.5% (21/24)` (+20.8 pp)** | 885 | −96.8% |
+
+*(注：在完全不给库名的盲问场景 `Blind Question` 下，全表集召回亦从平铺基线 `45.8% (11/24)` 跃升至 **`66.7% (16/24)` (+20.9 pp)**，单表召回从 `58.1% → 75.7%`；剩余 3 例尾部缺表可由 L4 运行时 `inspect_schema(table=...)` 按需动态补齐。)*
+
 ### 5.2 阿里云百炼跨模型分层实测与 McNemar 显著性检验（`dev-clear`）
 
 在阿里云百炼同一平台下通过 [scripts/eval_model_routing.py](../scripts/eval_model_routing.py) 按难度分层配对评测 `qwen-flash`、`qwen-plus`、`qwen-max`（存档于 [`model-routing-pareto-summary.json`](../evaluation/results/model-routing-pareto-summary.json)、[`model-routing-medium19-summary.json`](../evaluation/results/model-routing-medium19-summary.json)、[`model-routing-hard12-summary.json`](../evaluation/results/model-routing-hard12-summary.json)）：

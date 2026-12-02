@@ -17,12 +17,19 @@ from pathlib import Path
 from typing import Any
 
 import sqlglot
+import yaml
 from dotenv import load_dotenv
 from sqlglot import exp
 
 from chatbi.context.bm25 import BM25Index
 from chatbi.context.embeddings import CachedEmbedder, Embedder, FeatureHashEmbedder, HTTPEmbedder, cosine_similarity
-from chatbi.context.hybrid_rag import expand_fk_closure, reciprocal_rank_fusion
+from chatbi.context.hybrid_rag import (
+    BailianReranker,
+    HierarchicalTableRetriever,
+    enrich_schema_graph_with_rsi,
+    expand_fk_closure,
+    reciprocal_rank_fusion,
+)
 from chatbi.engine.storage import Store
 from chatbi.guardrails.semantics import PROJECT_ROOT
 
@@ -227,9 +234,85 @@ def _eval_retrieval_mode(
     return summary
 
 
+def _run_hierarchical_ablation(
+    eval_tasks: list[dict[str, Any]],
+    federated_graph: dict[str, Any],
+    *,
+    embedder: Embedder,
+    reranker: BailianReranker | None,
+    rsi_docs: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Run controlled layered ablation on 432 real tables: Flat -> Domain Route -> Rerank -> RSI FK Enrichment."""
+    raw_entities = federated_graph["entities"]
+    full_tokens = max(1, int(sum(len(m["ddl"]) for m in raw_entities.values()) / 3.2))
+
+    enriched_graph = enrich_schema_graph_with_rsi(federated_graph, rsi_docs, federated=True) if rsi_docs else federated_graph
+    base_ret = HierarchicalTableRetriever(federated_graph, embedder=embedder, reranker=reranker)
+    enr_ret = HierarchicalTableRetriever(enriched_graph, embedder=embedder, reranker=reranker)
+
+    arms = [
+        ("flat_hybrid_top10", base_ret, dict(use_domain_routing=False, use_reranker=False, use_fk_closure=False, coarse_k=25, top_k=10)),
+        ("L1_domain_route_top10", base_ret, dict(use_domain_routing=True, top_domains=2, use_reranker=False, use_fk_closure=False, coarse_k=25, top_k=10)),
+        ("L1_L2_rerank_top10", base_ret, dict(use_domain_routing=True, top_domains=2, use_reranker=True, use_fk_closure=False, coarse_k=25, top_k=10)),
+        ("L1_L2_L3_rsi_fk_top10", enr_ret, dict(use_domain_routing=True, top_domains=2, use_reranker=True, use_fk_closure=True, coarse_k=25, top_k=10, max_fk_bridges=4)),
+        ("L1_L2_L3_rsi_fk_top12", enr_ret, dict(use_domain_routing=True, top_domains=2, use_reranker=True, use_fk_closure=True, coarse_k=30, top_k=12, max_fk_bridges=4)),
+    ]
+
+    def _eval_query_mode(include_db_hint: bool) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for name, ret, kw in arms:
+            th = tt = fs = dom_hit = 0
+            toks: list[int] = []
+            misses: list[dict[str, Any]] = []
+            for t in eval_tasks:
+                q = f"{t['db']} {t['question']}" if include_db_hint else t["question"]
+                gold = {f"{t['db']}.{g}".lower() for g in t["gold_tables"] if f"{t['db']}.{g}".lower() in raw_entities}
+                if not gold:
+                    continue
+                res = ret.retrieve(q, **kw)
+                picked = set(res.selected_tables)
+                if t["db"].lower() in res.routed_domains:
+                    dom_hit += 1
+                th += len(gold & picked)
+                tt += len(gold)
+                if gold <= picked:
+                    fs += 1
+                else:
+                    misses.append({"id": t["instance_id"], "db": t["db"], "missing": sorted(gold - picked), "routed": res.routed_domains})
+                chars = sum(len(raw_entities[x]["ddl"]) for x in picked if x in raw_entities)
+                toks.append(max(1, int(chars / 3.2)))
+            n = len(toks)
+            avg_tok = round(sum(toks) / max(1, n), 1)
+            out[name] = {
+                "table_recall": round(th / max(1, tt), 4),
+                "table_hits": th,
+                "table_total": tt,
+                "full_table_set_recall": round(fs / max(1, n), 4),
+                "full_set_hits": fs,
+                "total_tasks": n,
+                "domain_route_hit_rate": round(dom_hit / max(1, n), 4),
+                "avg_context_tokens": avg_tok,
+                "token_reduction_pct": round((1.0 - avg_tok / full_tokens) * 100.0, 1),
+                "misses": misses,
+            }
+        return out
+
+    return {
+        "benchmark": "Spider 2.0-Lite 432-Table Hierarchical Retrieval & Rerank Ablation",
+        "embedder": embedder.model_id,
+        "reranker": reranker.reranker_id if reranker else "noop",
+        "rsi_dbs_loaded": len(rsi_docs),
+        "total_real_tables": len(raw_entities),
+        "full_schema_tokens": full_tokens,
+        "federated_with_db_hint": _eval_query_mode(include_db_hint=True),
+        "federated_blind_question": _eval_query_mode(include_db_hint=False),
+    }
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Evaluate Spider 2.0-Lite 398-table retrieval.")
+    parser = argparse.ArgumentParser(description="Evaluate Spider 2.0-Lite 398/432-table retrieval.")
     parser.add_argument("--dense", action="store_true", help="Use configured HTTP dense embedder (e.g. Bailian text-embedding-v3) with SQLite cache.")
+    parser.add_argument("--hierarchical", action="store_true", help="Run 4-layer hierarchical retrieval + gte-rerank-v2 + RSI FK closure ablation.")
     args = parser.parse_args()
 
     load_dotenv(override=True)
@@ -238,7 +321,7 @@ def main() -> None:
 
     embedder: Embedder | None = None
     embedder_label = "subword-hash-256"
-    if args.dense:
+    if args.dense or args.hierarchical:
         raw_emb = HTTPEmbedder.from_env()
         if raw_emb is None:
             raise SystemExit("CHATBI_EMBEDDING_MODEL / API key not configured in .env")
@@ -258,6 +341,45 @@ def main() -> None:
             gold_tables = _extract_gold_tables(sql_path.read_text(encoding="utf-8", errors="ignore"))
             if gold_tables:
                 eval_tasks.append({**r, "gold_tables": sorted(gold_tables)})
+
+    if args.hierarchical:
+        reranker = BailianReranker.from_env()
+        rsi_docs: dict[str, dict[str, Any]] = {}
+        for sub in ("auto_semantics_v2", "auto_semantics"):
+            sdir = SPIDER2_ROOT / sub
+            if sdir.exists():
+                for yf in sdir.glob("*.yaml"):
+                    if yf.stem not in rsi_docs:
+                        rsi_docs[yf.stem] = yaml.safe_load(yf.read_text(encoding="utf-8"))
+        report = _run_hierarchical_ablation(
+            eval_tasks,
+            federated_graph,
+            embedder=embedder,
+            reranker=reranker,
+            rsi_docs=rsi_docs,
+        )
+        out_path = PROJECT_ROOT / "evaluation" / "results" / "spider2-lite-hierarchical-retrieval-summary.json"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(
+            f"Spider 2.0-Lite Hierarchical Retrieval [{embedder_label} + {report['reranker']}]: "
+            f"{len(per_db)} DBs, {len(federated_graph['entities'])} Real Tables, {len(eval_tasks)} Gold-SQL Tasks "
+            f"(Full DDL={report['full_schema_tokens']:,} tok)\n"
+        )
+        for sec_label, sec_key in (("With DB Hint", "federated_with_db_hint"), ("Blind Question (No DB Name)", "federated_blind_question")):
+            print(f"=== {sec_label} ===")
+            print("| Strategy | Domain Hit | Table Recall | Full Table-Set Recall | Avg Tokens | Reduction |")
+            print("| :--- | :---: | :---: | :---: | :---: | :---: |")
+            for name, d in report[sec_key].items():
+                print(
+                    f"| `{name}` | {d['domain_route_hit_rate']*100:.1f}% | "
+                    f"{d['table_recall']*100:.1f}% ({d['table_hits']}/{d['table_total']}) | "
+                    f"**{d['full_table_set_recall']*100:.1f}% ({d['full_set_hits']}/{d['total_tasks']})** | "
+                    f"{d['avg_context_tokens']:,.0f} | −{d['token_reduction_pct']}% |"
+                )
+            print()
+        print(f"Saved to {out_path}")
+        return
 
     fed_summary = _eval_retrieval_mode(eval_tasks, federated_graph, federated=True, top_k=10, embedder=embedder)
 

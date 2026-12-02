@@ -1,0 +1,1663 @@
+{
+  "benchmark": "Spider 2.0-Lite 432-Table Hierarchical Retrieval & Rerank Ablation",
+  "embedder": "http:text-embedding-v3",
+  "reranker": "bailian:gte-rerank-v2",
+  "rsi_dbs_loaded": 16,
+  "total_real_tables": 432,
+  "full_schema_tokens": 27255,
+  "federated_with_db_hint": {
+    "flat_hybrid_top10": {
+      "table_recall": 0.7973,
+      "table_hits": 59,
+      "table_total": 74,
+      "full_table_set_recall": 0.6667,
+      "full_set_hits": 16,
+      "total_tasks": 24,
+      "domain_route_hit_rate": 1.0,
+      "avg_context_tokens": 793.8,
+      "token_reduction_pct": 97.1,
+      "misses": [
+        {
+          "id": "local003",
+          "db": "E_commerce",
+          "missing": [
+            "e_commerce.customers",
+            "e_commerce.order_items"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        },
+        {
+          "id": "local004",
+          "db": "E_commerce",
+          "missing": [
+            "e_commerce.customers"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        },
+        {
+          "id": "local008",
+          "db": "Baseball",
+          "missing": [
+            "baseball.batting"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        },
+        {
+          "id": "local038",
+          "db": "Pagila",
+          "missing": [
+            "pagila.film"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        },
+        {
+          "id": "local039",
+          "db": "Pagila",
+          "missing": [
+            "pagila.address",
+            "pagila.city",
+            "pagila.customer",
+            "pagila.inventory"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        },
+        {
+          "id": "local099",
+          "db": "Db-IMDB",
+          "missing": [
+            "db-imdb.m_cast",
+            "db-imdb.person"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        },
+        {
+          "id": "local219",
+          "db": "EU_soccer",
+          "missing": [
+            "eu_soccer.player"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        },
+        {
+          "id": "local309",
+          "db": "f1",
+          "missing": [
+            "f1.constructors",
+            "f1.races",
+            "f1.results"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        }
+      ]
+    },
+    "L1_domain_route_top10": {
+      "table_recall": 0.8378,
+      "table_hits": 62,
+      "table_total": 74,
+      "full_table_set_recall": 0.75,
+      "full_set_hits": 18,
+      "total_tasks": 24,
+      "domain_route_hit_rate": 0.9583,
+      "avg_context_tokens": 782.5,
+      "token_reduction_pct": 97.1,
+      "misses": [
+        {
+          "id": "local003",
+          "db": "E_commerce",
+          "missing": [
+            "e_commerce.customers",
+            "e_commerce.order_items",
+            "e_commerce.orders"
+          ],
+          "routed": [
+            "electronic_sales",
+            "complex_oracle"
+          ]
+        },
+        {
+          "id": "local038",
+          "db": "Pagila",
+          "missing": [
+            "pagila.film"
+          ],
+          "routed": [
+            "pagila",
+            "sqlite-sakila"
+          ]
+        },
+        {
+          "id": "local039",
+          "db": "Pagila",
+          "missing": [
+            "pagila.address",
+            "pagila.customer",
+            "pagila.inventory"
+          ],
+          "routed": [
+            "pagila",
+            "sqlite-sakila"
+          ]
+        },
+        {
+          "id": "local099",
+          "db": "Db-IMDB",
+          "missing": [
+            "db-imdb.person"
+          ],
+          "routed": [
+            "db-imdb",
+            "imdb_movies"
+          ]
+        },
+        {
+          "id": "local219",
+          "db": "EU_soccer",
+          "missing": [
+            "eu_soccer.player"
+          ],
+          "routed": [
+            "eu_soccer",
+            "baseball"
+          ]
+        },
+        {
+          "id": "local309",
+          "db": "f1",
+          "missing": [
+            "f1.constructors",
+            "f1.races",
+            "f1.results"
+          ],
+          "routed": [
+            "f1",
+            "baseball"
+          ]
+        }
+      ]
+    },
+    "L1_L2_rerank_top10": {
+      "table_recall": 0.8649,
+      "table_hits": 64,
+      "table_total": 74,
+      "full_table_set_recall": 0.8333,
+      "full_set_hits": 20,
+      "total_tasks": 24,
+      "domain_route_hit_rate": 0.9583,
+      "avg_context_tokens": 698.5,
+      "token_reduction_pct": 97.4,
+      "misses": [
+        {
+          "id": "local003",
+          "db": "E_commerce",
+          "missing": [
+            "e_commerce.customers",
+            "e_commerce.order_items",
+            "e_commerce.orders"
+          ],
+          "routed": [
+            "electronic_sales",
+            "complex_oracle"
+          ]
+        },
+        {
+          "id": "local038",
+          "db": "Pagila",
+          "missing": [
+            "pagila.film",
+            "pagila.language"
+          ],
+          "routed": [
+            "pagila",
+            "sqlite-sakila"
+          ]
+        },
+        {
+          "id": "local039",
+          "db": "Pagila",
+          "missing": [
+            "pagila.address",
+            "pagila.customer"
+          ],
+          "routed": [
+            "pagila",
+            "sqlite-sakila"
+          ]
+        },
+        {
+          "id": "local309",
+          "db": "f1",
+          "missing": [
+            "f1.drivers",
+            "f1.races",
+            "f1.results"
+          ],
+          "routed": [
+            "f1",
+            "baseball"
+          ]
+        }
+      ]
+    },
+    "L1_L2_L3_rsi_fk_top10": {
+      "table_recall": 0.9054,
+      "table_hits": 67,
+      "table_total": 74,
+      "full_table_set_recall": 0.875,
+      "full_set_hits": 21,
+      "total_tasks": 24,
+      "domain_route_hit_rate": 0.9583,
+      "avg_context_tokens": 721.1,
+      "token_reduction_pct": 97.4,
+      "misses": [
+        {
+          "id": "local003",
+          "db": "E_commerce",
+          "missing": [
+            "e_commerce.customers",
+            "e_commerce.order_items",
+            "e_commerce.orders"
+          ],
+          "routed": [
+            "electronic_sales",
+            "complex_oracle"
+          ]
+        },
+        {
+          "id": "local039",
+          "db": "Pagila",
+          "missing": [
+            "pagila.customer",
+            "pagila.inventory"
+          ],
+          "routed": [
+            "pagila",
+            "sqlite-sakila"
+          ]
+        },
+        {
+          "id": "local309",
+          "db": "f1",
+          "missing": [
+            "f1.races",
+            "f1.results"
+          ],
+          "routed": [
+            "f1",
+            "baseball"
+          ]
+        }
+      ]
+    },
+    "L1_L2_L3_rsi_fk_top12": {
+      "table_recall": 0.9189,
+      "table_hits": 68,
+      "table_total": 74,
+      "full_table_set_recall": 0.875,
+      "full_set_hits": 21,
+      "total_tasks": 24,
+      "domain_route_hit_rate": 0.9583,
+      "avg_context_tokens": 884.8,
+      "token_reduction_pct": 96.8,
+      "misses": [
+        {
+          "id": "local003",
+          "db": "E_commerce",
+          "missing": [
+            "e_commerce.customers",
+            "e_commerce.order_items",
+            "e_commerce.orders"
+          ],
+          "routed": [
+            "electronic_sales",
+            "complex_oracle"
+          ]
+        },
+        {
+          "id": "local039",
+          "db": "Pagila",
+          "missing": [
+            "pagila.customer"
+          ],
+          "routed": [
+            "pagila",
+            "sqlite-sakila"
+          ]
+        },
+        {
+          "id": "local309",
+          "db": "f1",
+          "missing": [
+            "f1.races",
+            "f1.results"
+          ],
+          "routed": [
+            "f1",
+            "baseball"
+          ]
+        }
+      ]
+    }
+  },
+  "federated_blind_question": {
+    "flat_hybrid_top10": {
+      "table_recall": 0.5811,
+      "table_hits": 43,
+      "table_total": 74,
+      "full_table_set_recall": 0.4583,
+      "full_set_hits": 11,
+      "total_tasks": 24,
+      "domain_route_hit_rate": 1.0,
+      "avg_context_tokens": 839.0,
+      "token_reduction_pct": 96.9,
+      "misses": [
+        {
+          "id": "local003",
+          "db": "E_commerce",
+          "missing": [
+            "e_commerce.customers",
+            "e_commerce.order_items"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        },
+        {
+          "id": "local004",
+          "db": "E_commerce",
+          "missing": [
+            "e_commerce.customers"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        },
+        {
+          "id": "local008",
+          "db": "Baseball",
+          "missing": [
+            "baseball.batting"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        },
+        {
+          "id": "local019",
+          "db": "WWE",
+          "missing": [
+            "wwe.belts",
+            "wwe.events",
+            "wwe.locations",
+            "wwe.promotions"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        },
+        {
+          "id": "local022",
+          "db": "IPL",
+          "missing": [
+            "ipl.player"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        },
+        {
+          "id": "local029",
+          "db": "Brazilian_E_Commerce",
+          "missing": [
+            "brazilian_e_commerce.olist_order_payments",
+            "brazilian_e_commerce.olist_orders"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        },
+        {
+          "id": "local038",
+          "db": "Pagila",
+          "missing": [
+            "pagila.category",
+            "pagila.film",
+            "pagila.film_category",
+            "pagila.language"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        },
+        {
+          "id": "local039",
+          "db": "Pagila",
+          "missing": [
+            "pagila.address",
+            "pagila.category",
+            "pagila.city",
+            "pagila.customer",
+            "pagila.inventory",
+            "pagila.rental"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        },
+        {
+          "id": "local066",
+          "db": "modern_data",
+          "missing": [
+            "modern_data.pizza_toppings"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        },
+        {
+          "id": "local099",
+          "db": "Db-IMDB",
+          "missing": [
+            "db-imdb.m_cast",
+            "db-imdb.person"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        },
+        {
+          "id": "local199",
+          "db": "sqlite-sakila",
+          "missing": [
+            "sqlite-sakila.staff"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        },
+        {
+          "id": "local219",
+          "db": "EU_soccer",
+          "missing": [
+            "eu_soccer.league",
+            "eu_soccer.player",
+            "eu_soccer.team"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        },
+        {
+          "id": "local309",
+          "db": "f1",
+          "missing": [
+            "f1.constructors",
+            "f1.races",
+            "f1.results"
+          ],
+          "routed": [
+            "adventureworks",
+            "airlines",
+            "bank_sales_trading",
+            "baseball",
+            "bowlingleague",
+            "brazilian_e_commerce",
+            "california_traffic_collision",
+            "chinook",
+            "city_legislation",
+            "complex_oracle",
+            "db-imdb",
+            "delivery_center",
+            "e_commerce",
+            "education_business",
+            "electronic_sales",
+            "entertainmentagency",
+            "eu_soccer",
+            "f1",
+            "imdb_movies",
+            "ipl",
+            "log",
+            "modern_data",
+            "music",
+            "northwind",
+            "oracle_sql",
+            "pagila",
+            "school_scheduling",
+            "sqlite-sakila",
+            "stacking",
+            "wwe"
+          ]
+        }
+      ]
+    },
+    "L1_domain_route_top10": {
+      "table_recall": 0.6216,
+      "table_hits": 46,
+      "table_total": 74,
+      "full_table_set_recall": 0.5,
+      "full_set_hits": 12,
+      "total_tasks": 24,
+      "domain_route_hit_rate": 0.8333,
+      "avg_context_tokens": 832.9,
+      "token_reduction_pct": 96.9,
+      "misses": [
+        {
+          "id": "local003",
+          "db": "E_commerce",
+          "missing": [
+            "e_commerce.customers",
+            "e_commerce.order_items",
+            "e_commerce.orders"
+          ],
+          "routed": [
+            "complex_oracle",
+            "modern_data"
+          ]
+        },
+        {
+          "id": "local004",
+          "db": "E_commerce",
+          "missing": [
+            "e_commerce.customers",
+            "e_commerce.order_payments",
+            "e_commerce.orders"
+          ],
+          "routed": [
+            "brazilian_e_commerce",
+            "electronic_sales"
+          ]
+        },
+        {
+          "id": "local008",
+          "db": "Baseball",
+          "missing": [
+            "baseball.batting"
+          ],
+          "routed": [
+            "ipl",
+            "baseball"
+          ]
+        },
+        {
+          "id": "local019",
+          "db": "WWE",
+          "missing": [
+            "wwe.belts",
+            "wwe.events",
+            "wwe.locations",
+            "wwe.promotions"
+          ],
+          "routed": [
+            "wwe",
+            "ipl"
+          ]
+        },
+        {
+          "id": "local022",
+          "db": "IPL",
+          "missing": [
+            "ipl.player"
+          ],
+          "routed": [
+            "ipl",
+            "eu_soccer"
+          ]
+        },
+        {
+          "id": "local038",
+          "db": "Pagila",
+          "missing": [
+            "pagila.film"
+          ],
+          "routed": [
+            "sqlite-sakila",
+            "pagila"
+          ]
+        },
+        {
+          "id": "local039",
+          "db": "Pagila",
+          "missing": [
+            "pagila.address",
+            "pagila.category",
+            "pagila.city",
+            "pagila.customer",
+            "pagila.inventory"
+          ],
+          "routed": [
+            "sqlite-sakila",
+            "pagila"
+          ]
+        },
+        {
+          "id": "local099",
+          "db": "Db-IMDB",
+          "missing": [
+            "db-imdb.m_cast",
+            "db-imdb.m_director",
+            "db-imdb.person"
+          ],
+          "routed": [
+            "sqlite-sakila",
+            "imdb_movies"
+          ]
+        },
+        {
+          "id": "local197",
+          "db": "sqlite-sakila",
+          "missing": [
+            "sqlite-sakila.payment"
+          ],
+          "routed": [
+            "bank_sales_trading",
+            "education_business"
+          ]
+        },
+        {
+          "id": "local199",
+          "db": "sqlite-sakila",
+          "missing": [
+            "sqlite-sakila.staff"
+          ],
+          "routed": [
+            "sqlite-sakila",
+            "pagila"
+          ]
+        },
+        {
+          "id": "local219",
+          "db": "EU_soccer",
+          "missing": [
+            "eu_soccer.league",
+            "eu_soccer.player"
+          ],
+          "routed": [
+            "baseball",
+            "eu_soccer"
+          ]
+        },
+        {
+          "id": "local309",
+          "db": "f1",
+          "missing": [
+            "f1.constructors",
+            "f1.races",
+            "f1.results"
+          ],
+          "routed": [
+            "f1",
+            "baseball"
+          ]
+        }
+      ]
+    },
+    "L1_L2_rerank_top10": {
+      "table_recall": 0.6757,
+      "table_hits": 50,
+      "table_total": 74,
+      "full_table_set_recall": 0.625,
+      "full_set_hits": 15,
+      "total_tasks": 24,
+      "domain_route_hit_rate": 0.8333,
+      "avg_context_tokens": 784.1,
+      "token_reduction_pct": 97.1,
+      "misses": [
+        {
+          "id": "local003",
+          "db": "E_commerce",
+          "missing": [
+            "e_commerce.customers",
+            "e_commerce.order_items",
+            "e_commerce.orders"
+          ],
+          "routed": [
+            "complex_oracle",
+            "modern_data"
+          ]
+        },
+        {
+          "id": "local004",
+          "db": "E_commerce",
+          "missing": [
+            "e_commerce.customers",
+            "e_commerce.order_payments",
+            "e_commerce.orders"
+          ],
+          "routed": [
+            "brazilian_e_commerce",
+            "electronic_sales"
+          ]
+        },
+        {
+          "id": "local022",
+          "db": "IPL",
+          "missing": [
+            "ipl.player"
+          ],
+          "routed": [
+            "ipl",
+            "eu_soccer"
+          ]
+        },
+        {
+          "id": "local038",
+          "db": "Pagila",
+          "missing": [
+            "pagila.category",
+            "pagila.film",
+            "pagila.language"
+          ],
+          "routed": [
+            "sqlite-sakila",
+            "pagila"
+          ]
+        },
+        {
+          "id": "local039",
+          "db": "Pagila",
+          "missing": [
+            "pagila.address",
+            "pagila.city",
+            "pagila.customer",
+            "pagila.film",
+            "pagila.rental"
+          ],
+          "routed": [
+            "sqlite-sakila",
+            "pagila"
+          ]
+        },
+        {
+          "id": "local099",
+          "db": "Db-IMDB",
+          "missing": [
+            "db-imdb.m_cast",
+            "db-imdb.m_director",
+            "db-imdb.person"
+          ],
+          "routed": [
+            "sqlite-sakila",
+            "imdb_movies"
+          ]
+        },
+        {
+          "id": "local197",
+          "db": "sqlite-sakila",
+          "missing": [
+            "sqlite-sakila.payment"
+          ],
+          "routed": [
+            "bank_sales_trading",
+            "education_business"
+          ]
+        },
+        {
+          "id": "local219",
+          "db": "EU_soccer",
+          "missing": [
+            "eu_soccer.league",
+            "eu_soccer.player"
+          ],
+          "routed": [
+            "baseball",
+            "eu_soccer"
+          ]
+        },
+        {
+          "id": "local309",
+          "db": "f1",
+          "missing": [
+            "f1.constructors",
+            "f1.drivers",
+            "f1.races"
+          ],
+          "routed": [
+            "f1",
+            "baseball"
+          ]
+        }
+      ]
+    },
+    "L1_L2_L3_rsi_fk_top10": {
+      "table_recall": 0.7027,
+      "table_hits": 52,
+      "table_total": 74,
+      "full_table_set_recall": 0.5833,
+      "full_set_hits": 14,
+      "total_tasks": 24,
+      "domain_route_hit_rate": 0.8333,
+      "avg_context_tokens": 841.0,
+      "token_reduction_pct": 96.9,
+      "misses": [
+        {
+          "id": "local003",
+          "db": "E_commerce",
+          "missing": [
+            "e_commerce.customers",
+            "e_commerce.order_items",
+            "e_commerce.orders"
+          ],
+          "routed": [
+            "complex_oracle",
+            "modern_data"
+          ]
+        },
+        {
+          "id": "local004",
+          "db": "E_commerce",
+          "missing": [
+            "e_commerce.customers",
+            "e_commerce.order_payments",
+            "e_commerce.orders"
+          ],
+          "routed": [
+            "brazilian_e_commerce",
+            "electronic_sales"
+          ]
+        },
+        {
+          "id": "local022",
+          "db": "IPL",
+          "missing": [
+            "ipl.ball_by_ball",
+            "ipl.player"
+          ],
+          "routed": [
+            "ipl",
+            "eu_soccer"
+          ]
+        },
+        {
+          "id": "local023",
+          "db": "IPL",
+          "missing": [
+            "ipl.ball_by_ball"
+          ],
+          "routed": [
+            "ipl",
+            "eu_soccer"
+          ]
+        },
+        {
+          "id": "local038",
+          "db": "Pagila",
+          "missing": [
+            "pagila.film",
+            "pagila.film_category"
+          ],
+          "routed": [
+            "sqlite-sakila",
+            "pagila"
+          ]
+        },
+        {
+          "id": "local039",
+          "db": "Pagila",
+          "missing": [
+            "pagila.customer",
+            "pagila.film",
+            "pagila.inventory",
+            "pagila.rental"
+          ],
+          "routed": [
+            "sqlite-sakila",
+            "pagila"
+          ]
+        },
+        {
+          "id": "local099",
+          "db": "Db-IMDB",
+          "missing": [
+            "db-imdb.m_cast",
+            "db-imdb.m_director",
+            "db-imdb.person"
+          ],
+          "routed": [
+            "sqlite-sakila",
+            "imdb_movies"
+          ]
+        },
+        {
+          "id": "local197",
+          "db": "sqlite-sakila",
+          "missing": [
+            "sqlite-sakila.payment"
+          ],
+          "routed": [
+            "bank_sales_trading",
+            "education_business"
+          ]
+        },
+        {
+          "id": "local219",
+          "db": "EU_soccer",
+          "missing": [
+            "eu_soccer.league",
+            "eu_soccer.player"
+          ],
+          "routed": [
+            "baseball",
+            "eu_soccer"
+          ]
+        },
+        {
+          "id": "local309",
+          "db": "f1",
+          "missing": [
+            "f1.races"
+          ],
+          "routed": [
+            "f1",
+            "baseball"
+          ]
+        }
+      ]
+    },
+    "L1_L2_L3_rsi_fk_top12": {
+      "table_recall": 0.7568,
+      "table_hits": 56,
+      "table_total": 74,
+      "full_table_set_recall": 0.6667,
+      "full_set_hits": 16,
+      "total_tasks": 24,
+      "domain_route_hit_rate": 0.8333,
+      "avg_context_tokens": 989.6,
+      "token_reduction_pct": 96.4,
+      "misses": [
+        {
+          "id": "local003",
+          "db": "E_commerce",
+          "missing": [
+            "e_commerce.customers",
+            "e_commerce.order_items",
+            "e_commerce.orders"
+          ],
+          "routed": [
+            "complex_oracle",
+            "modern_data"
+          ]
+        },
+        {
+          "id": "local004",
+          "db": "E_commerce",
+          "missing": [
+            "e_commerce.customers",
+            "e_commerce.order_payments",
+            "e_commerce.orders"
+          ],
+          "routed": [
+            "brazilian_e_commerce",
+            "electronic_sales"
+          ]
+        },
+        {
+          "id": "local022",
+          "db": "IPL",
+          "missing": [
+            "ipl.player"
+          ],
+          "routed": [
+            "ipl",
+            "eu_soccer"
+          ]
+        },
+        {
+          "id": "local039",
+          "db": "Pagila",
+          "missing": [
+            "pagila.customer",
+            "pagila.film",
+            "pagila.inventory",
+            "pagila.rental"
+          ],
+          "routed": [
+            "sqlite-sakila",
+            "pagila"
+          ]
+        },
+        {
+          "id": "local099",
+          "db": "Db-IMDB",
+          "missing": [
+            "db-imdb.m_cast",
+            "db-imdb.m_director",
+            "db-imdb.person"
+          ],
+          "routed": [
+            "sqlite-sakila",
+            "imdb_movies"
+          ]
+        },
+        {
+          "id": "local197",
+          "db": "sqlite-sakila",
+          "missing": [
+            "sqlite-sakila.payment"
+          ],
+          "routed": [
+            "bank_sales_trading",
+            "education_business"
+          ]
+        },
+        {
+          "id": "local219",
+          "db": "EU_soccer",
+          "missing": [
+            "eu_soccer.league",
+            "eu_soccer.player"
+          ],
+          "routed": [
+            "baseball",
+            "eu_soccer"
+          ]
+        },
+        {
+          "id": "local309",
+          "db": "f1",
+          "missing": [
+            "f1.races"
+          ],
+          "routed": [
+            "f1",
+            "baseball"
+          ]
+        }
+      ]
+    }
+  }
+}
