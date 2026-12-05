@@ -1,4 +1,4 @@
-# ChatBI Agent: Proactive Data Agent with Business Ontology & Verifiable SQL Guardrails
+# Proactive Data Agent: Two-Stage Proactive Sentinel with Business Ontology & Verifiable SQL Guardrails
 
 面向企业级数据分析场景的 **两级主动型数据 Agent（Two-Stage Proactive Sentinel + Lightweight Business Ontology）** 与 **可验证问数 / 自主二阶归因引擎**。
 
@@ -101,7 +101,7 @@ flowchart TD
 
 *(另完成 5 组 Verifiable RSI 离线语义构建与 Push vs Pull 严格消融：Pull 模式较 Push 降低单步上下文负载 **−20.1%** 且 0 退化，并反向实证离线物理库无法替代受治理的 Business Ontology 业务口径。)*
 
-详细误差剖析（含 `OL037`/`OL077` 边界、二阶归因方向性差异、Push vs Pull 消融与 135 题按库拆解）见 [`docs/EVALUATION.md`](docs/EVALUATION.md)，架构取舍见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)，面试复盘故事见 [`docs/INTERVIEW_STORIES.md`](docs/INTERVIEW_STORIES.md)。
+详细误差剖析（含 `OL037`/`OL077` 边界、二阶归因方向性差异、Push vs Pull 消融与 135 题按库拆解）见 [`docs/EVALUATION.md`](docs/EVALUATION.md)，架构取舍见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
 
 ---
 
@@ -152,9 +152,7 @@ PYTHONPATH=src .venv/bin/python scripts/audit_d6_root_cause.py --database var/ol
 │   └── semantics/                  # 指标契约、外键粒度图、四层业务本体与模型能力目录 (model_catalog.yaml)
 ├── docs/
 │   ├── ARCHITECTURE.md             # 核心架构设计与工程权衡
-│   ├── EVALUATION.md               # 内域 612 例消融、Spider 2.0-Lite 135/135 全量评测与误差分析
-│   ├── INTERVIEW_STORIES.md        # 8 个踩坑实战故事、高频追问与简历文案模板
-│   └── INTERVIEW_NOTES.md          # 核心技术深挖 Q&A
+│   └── EVALUATION.md               # 内域 612 例消融、Spider 2.0-Lite 135/135 全量评测与误差分析
 ├── evaluation/
 │   ├── frozen/v1/                  # 冻结问数基准 (dev 48 / test 30) 与 SHA-256 清单
 │   ├── investigation/v2/           # 冻结异动归因基准 (dev 32 / holdout 16)
