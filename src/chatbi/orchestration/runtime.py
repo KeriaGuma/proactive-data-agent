@@ -47,6 +47,65 @@ class Limits:
     call_tokens: int = 3_000
 
 
+def _parse_tool_arguments(raw: str | dict | None) -> tuple[dict, str]:
+    """Parse tool-call JSON arguments with deterministic repair for common LLM syntax glitches.
+
+    Repairs only harmless syntax issues (e.g. invalid `\\'` escape or truncated trailing `}` / `]`)
+    and returns `(parsed_dict, canonical_json_str)` so message history always stays valid JSON.
+    """
+    if isinstance(raw, dict):
+        return raw, json.dumps(raw, ensure_ascii=False)
+    text = (raw or "").strip()
+    if not text:
+        return {}, "{}"
+    try:
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("tool arguments must be a JSON object")
+        return parsed, text
+    except json.JSONDecodeError:
+        pass
+
+    # Deterministic repair pass 1: fix illegal JSON escape \' -> '
+    repaired = text.replace("\\'", "'")
+    candidates = [repaired]
+
+    # Deterministic repair pass 2: close unclosed trailing ] / } caused by token cap or missed brace
+    stack: list[str] = []
+    in_str = False
+    esc = False
+    for ch in repaired:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch in "{[":
+                stack.append("}" if ch == "{" else "]")
+            elif ch in "}]" and stack and stack[-1] == ch:
+                stack.pop()
+    if stack:
+        suffix = "".join(reversed(stack))
+        candidates.append(repaired + suffix)
+        if in_str:
+            candidates.append(repaired + '"' + suffix)
+
+    last_err: Exception | None = None
+    for cand in candidates:
+        try:
+            parsed = json.loads(cand)
+            if isinstance(parsed, dict):
+                return parsed, json.dumps(parsed, ensure_ascii=False)
+        except json.JSONDecodeError as exc:
+            last_err = exc
+    raise last_err or json.JSONDecodeError("Invalid tool arguments JSON", text, 0)
+
+
 class Runtime:
     """Controllable single-tool-per-step ReAct loop with Hybrid RAG context and deterministic ambiguity checks."""
 
@@ -536,9 +595,37 @@ class Runtime:
             state.messages.append({"role": "user", "content": "格式错误：每次必须且只能调用一个工具。"})
             self.store.save(state)
             return
-        state.messages.append(reply.message)
         call = calls[0]
         name = call["function"]["name"]
+        try:
+            parsed_args, canonical_args = _parse_tool_arguments(call["function"].get("arguments"))
+            call["function"]["arguments"] = canonical_args
+        except Exception as exc:
+            # Never append malformed tool_calls JSON into message history (prevents DashScope/OpenAI 400 Bad Request)
+            self.store.event(
+                state,
+                {
+                    "type": "action",
+                    "name": name,
+                    "arguments": call["function"].get("arguments"),
+                    "observation": {"error": f"{type(exc).__name__}: {str(exc)[:400]}"},
+                    "steps": state.steps,
+                    "idempotent_hit": False,
+                },
+            )
+            state.messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"格式错误：上一步调用工具 {name} 时的参数不是合法 JSON（{type(exc).__name__}）。"
+                        "请严格输出合法的 JSON 对象参数（避免未转义引号，适当精简摘要长度）并重试。"
+                    ),
+                }
+            )
+            self.store.save(state)
+            return
+
+        state.messages.append(reply.message)
         self.emit(state, "model_step", {"step": state.steps, "tool": name})
         trace_id = self._active_trace_id(state)
         tool_started = time.monotonic()
@@ -552,7 +639,7 @@ class Runtime:
                 state.status = Status.EXHAUSTED
                 observation = {"error": "模型调用耗尽预算，动作未执行"}
             else:
-                args = json.loads(call["function"]["arguments"])
+                args = parsed_args
                 action_sig = dumps([name, args])
                 state.repeats = state.repeats + 1 if state.last_action == action_sig else 0
                 state.last_action = action_sig

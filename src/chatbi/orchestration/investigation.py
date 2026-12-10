@@ -26,7 +26,7 @@ from chatbi.contracts import (
 from chatbi.engine.storage import dumps, fingerprint
 from chatbi.guardrails.comparison import compile_comparison
 from chatbi.guardrails.semantics import ASSETS_ROOT
-from chatbi.orchestration.runtime import Limits, Runtime
+from chatbi.orchestration.runtime import Limits, Runtime, _parse_tool_arguments
 from chatbi.orchestration.tools import Empty, Read, Tools
 
 
@@ -688,7 +688,13 @@ class QuerySummarizeRunner:
         state.steps = 1
         state.tokens = reply.tokens
         calls = reply.message.get("tool_calls", [])
-        args = json.loads(calls[0]["function"]["arguments"]) if calls else {"stop_reason": "sufficient_evidence"}
+        if calls:
+            try:
+                args, _ = _parse_tool_arguments(calls[0]["function"].get("arguments"))
+            except Exception:
+                args = {"stop_reason": "sufficient_evidence"}
+        else:
+            args = {"stop_reason": "sufficient_evidence"}
         self.tools.call(state, "finish_investigation", args)
         state.elapsed = time.monotonic() - started
         self.store.save(state)
@@ -739,7 +745,13 @@ class FixedDrilldownRunner:
         state.steps = 1
         state.tokens = reply.tokens
         calls = reply.message.get("tool_calls", [])
-        args = json.loads(calls[0]["function"]["arguments"]) if calls else {"stop_reason": "sufficient_evidence"}
+        if calls:
+            try:
+                args, _ = _parse_tool_arguments(calls[0]["function"].get("arguments"))
+            except Exception:
+                args = {"stop_reason": "sufficient_evidence"}
+        else:
+            args = {"stop_reason": "sufficient_evidence"}
         self.tools.call(state, "finish_investigation", args)
         state.elapsed = time.monotonic() - started
         self.store.save(state)

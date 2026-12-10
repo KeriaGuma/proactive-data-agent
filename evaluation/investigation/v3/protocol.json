@@ -1,0 +1,40 @@
+{
+  "date": "2026-12-09",
+  "version": 3,
+  "files": {
+    "dev.jsonl": {
+      "cases": 60,
+      "sha256": "5b3d8703641229cdf8ce5a076b0cd8900465a7f0ca6012870c51bc4898806ad7",
+      "temporal_window": "2018-01..2018-08"
+    },
+    "holdout.jsonl": {
+      "cases": 40,
+      "sha256": "16f9cdf2175ade8b5858e56521bd55bf1e8f1b362deffbb7dc5ffa547cd6bcac",
+      "temporal_window": "2017-04..2017-12"
+    }
+  },
+  "data": "Olist full public dataset (var/olist_full.duckdb, 99,441 orders); zero source-row mutation",
+  "split": "strict temporal split (dev=2018, holdout=2017) with 8 enterprise RCA scenario families",
+  "evaluation_pillars": {
+    "1_localization": [
+      "Hit@1",
+      "Hit@3",
+      "Recall@3",
+      "MRR",
+      "Same-Sign Hit@3",
+      "Adtributor Top-3 Hit"
+    ],
+    "2_faithfulness_redline": [
+      "independent DuckDB numeric verification",
+      "narrative number grounding rate & zero numeric hallucination",
+      "zero extrinsic causal fabrication (including causal_bait adversarial cases)",
+      "0-query OOD/RLS refusal & 0-step clarification"
+    ],
+    "3_efficiency_and_cost": [
+      "avg DB queries & steps",
+      "P50/P95 end-to-end latency & SLA pass rates (quick<=5s, RCA<=30s)",
+      "token consumption & estimated per-case USD/CNY cost"
+    ]
+  },
+  "frozen_policy_sha256": "2f4355de8a85116edf4c6327e26687d13bb8f7865e43db119972fba71598454a"
+}
