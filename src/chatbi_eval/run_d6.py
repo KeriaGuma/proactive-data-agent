@@ -20,7 +20,7 @@ from chatbi.engine.database import Database
 from chatbi.engine.storage import Store, dumps, sha256
 from chatbi.guardrails.semantics import ASSETS_ROOT, PROJECT_ROOT, Catalog
 from chatbi.models import HTTPModel
-from chatbi.orchestration.investigation import FixedDrilldownRunner, InvestigationRuntime, QuerySummarizeRunner
+from chatbi.orchestration.investigation import FixedDrilldownRunner, InvestigationRuntime, ParallelRCARunner, QuerySummarizeRunner
 from chatbi.orchestration.tools import Tools
 
 
@@ -122,7 +122,12 @@ def main() -> None:
     p.add_argument("--database", default="var/olist.duckdb")
     p.add_argument("--suite", choices=["v2", "v3"], default="v2")
     p.add_argument("--split", choices=["dev", "holdout"], default="dev")
-    p.add_argument("--arms", nargs="+", choices=["query_summarize", "fixed_drilldown", "autonomous"], default=["query_summarize", "fixed_drilldown", "autonomous"])
+    p.add_argument(
+        "--arms",
+        nargs="+",
+        choices=["query_summarize", "fixed_drilldown", "autonomous", "multi_agent_parallel"],
+        default=["query_summarize", "fixed_drilldown", "autonomous"],
+    )
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--workers", type=int, default=6)
     p.add_argument("--final-holdout", action="store_true")
@@ -174,6 +179,8 @@ def main() -> None:
                 state = QuerySummarizeRunner(model, tools, store, goal).run(sid, prompt)
             elif arm == "fixed_drilldown":
                 state = FixedDrilldownRunner(model, tools, store, goal).run(sid, prompt)
+            elif arm == "multi_agent_parallel":
+                state = ParallelRCARunner(model, tools, store, goal).run(sid, prompt)
             else:
                 state = InvestigationRuntime(model, tools, store, goal).turn(sid, prompt)
             verified = verify_investigation_outcome(task, state, store, sid, args.database, scope_states)

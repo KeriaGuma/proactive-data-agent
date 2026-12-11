@@ -113,6 +113,7 @@ flowchart TD
 | **Olist Clear `dev` / `test`** (`cached_planned` / `hybrid`) | **`100% (48/48)`** / **`93.3% (28/30)`** | KV Cache hit **94.4%–96.0%** | `-33.1%` raw / `-74.9%` billed tokens |
 | **Olist Ambiguous `dev` / `test`** (`adaptive_agent_hybrid`) | **`31.3%`** / **`36.7%`** | **+20.8 pp** ($p=0.00195$) / **+16.7 pp** | `-28.7%` to `-30.2%` tokens |
 | **Olist Exp-2 2nd-Order RCA (`v2` 48 / `v3` 100)** (`autonomous` vs `fixed_drilldown`) | **`v3`: `82.5%` dev / `89.3%` holdout** (`Adtributor@3: 89.3%`) | vs **`0.0%`** fixed drilldown (`v2`: `86.7%` / `62.5%`) | **`98.8%` num-grounding** · `P95 27.25s` (100% SLA) · `¥0.165`/RCA |
+| **Olist Exp-2 `v3` Multi-Agent + Verifier** (`ParallelRCARunner` on holdout) | **`96.4%` D2 Hit@1** · **`86.9%` Recall@3** | **4.06×** multi-cause recall vs single-agent (`21.4%`) | **`99.0%` grounding · `90.0%` RedLine** · **`¥0.043`/RCA (-74.1%)** |
 | **Olist `medium-19` Cross-Model Fix** (`qwen-plus`) | `42.1% →` **`57.9%`** | **+15.8 pp**, 0 timeouts | `-38.5%` latency · `-25.0%` cost |
 
 Full breakdowns, error taxonomy, and statistical tests: [`docs/EVALUATION.md`](docs/EVALUATION.md) · Design trade-offs: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).

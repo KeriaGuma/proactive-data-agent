@@ -175,3 +175,83 @@ def test_parse_tool_arguments_repairs_escaped_single_quote_and_missing_brace():
     assert "'beleza_saude'" in parsed["summary"]
     assert canonical.endswith("}")
 
+
+def test_parallel_rca_runner_fast_path_and_concurrent_fanout(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from chatbi.contracts import AnalysisGoal, Status
+    from chatbi.engine.database import Database
+    from chatbi.engine.storage import Store
+    from chatbi.guardrails.semantics import ASSETS_ROOT, PROJECT_ROOT, Catalog
+    from chatbi.orchestration.investigation import ParallelRCARunner
+    from chatbi.orchestration.tools import Tools
+
+    class DummyModel:
+        def __init__(self):
+            self.finish_calls = 0
+
+        def complete(self, messages, schemas, max_tokens, timeout):
+            if schemas and schemas[0]["function"]["name"] == "dispatch_branches":
+                args = {
+                    "branches": [
+                        {"dimension": "buyer_state", "focus_key": "SP", "target_dimensions": ["category"]},
+                        {"dimension": "seller_state", "focus_key": "SP", "target_dimensions": ["category"]},
+                    ],
+                    "rationale": "top two drivers",
+                }
+                return SimpleNamespace(
+                    tokens=120,
+                    message={"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "dispatch_branches", "arguments": json.dumps(args)}}]},
+                )
+            if schemas and schemas[0]["function"]["name"] == "submit_verification":
+                # Independent L2 Verifier returns PASS
+                args = {"verdict": "PASS", "issues": []}
+                return SimpleNamespace(
+                    tokens=90,
+                    message={"role": "assistant", "tool_calls": [{"id": "c_ver", "function": {"name": "submit_verification", "arguments": json.dumps(args)}}]},
+                )
+            if schemas and schemas[0]["function"]["name"] == "finish_investigation":
+                self.finish_calls += 1
+                if self.finish_calls == 1:
+                    # First draft intentionally injects an ungrounded hallucinated figure -> L1 gate intercepts!
+                    args = {"stop_reason": "sufficient_evidence", "summary": "结构拆解完成，核心品类下滑 99,999.99 BRL，未涉及外部因果。", "next_questions": []}
+                else:
+                    # Revised draft removes the hallucinated figure -> L1 gate passes!
+                    args = {"stop_reason": "sufficient_evidence", "summary": "结构拆解完成，未涉及外部因果。", "next_questions": []}
+                return SimpleNamespace(
+                    tokens=150,
+                    message={"role": "assistant", "tool_calls": [{"id": f"c2_{self.finish_calls}", "function": {"name": "finish_investigation", "arguments": json.dumps(args)}}]},
+                )
+            return SimpleNamespace(tokens=80, message={"role": "assistant", "content": "分支子结论完成。"})
+
+    cat = Catalog()
+    store = Store(tmp_path / "state.sqlite")
+    db = Database(str(PROJECT_ROOT / "var/olist.duckdb"), rls_policies=cat.rls_policies)
+    tools = Tools(db, cat, store, knowledge_dir=ASSETS_ROOT / "knowledge", enable_cache=False)
+
+    goal = AnalysisGoal.model_validate(
+        {
+            "metric": "item_sales",
+            "before": {"start": "2018-06-01", "end": "2018-07-01"},
+            "after": {"start": "2018-07-01", "end": "2018-08-01"},
+            "mode": "investigate",
+            "filters": {},
+            "requirements": [],
+            "coverage": "public_sample",
+        }
+    )
+    st = ParallelRCARunner(DummyModel(), tools, store, goal).run("sess-par-1", "调查异动")
+    assert st.status == Status.COMPLETED
+    rep = st.final["report"]
+    d2_bds = [d for d in rep["dimension_breakdowns"] if d.get("depth", 1) >= 2]
+    assert len(d2_bds) >= 2
+    assert len(rep["hypotheses"]) >= 2
+    assert st.workflow_data["parallel_branches"] == 2
+    # Verify L1 gate caught the hallucinated figure and triggered targeted revision
+    ver = st.workflow_data["verifier"]
+    assert ver["l1_initial_verdict"] == "FAIL"
+    assert ver["revised"] is True
+    assert ver["l1_final_verdict"] == "PASS"
+    assert "99,999.99" not in rep["unverified_summary"]
+
+

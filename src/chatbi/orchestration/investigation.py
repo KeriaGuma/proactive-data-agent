@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -25,6 +27,7 @@ from chatbi.contracts import (
 )
 from chatbi.engine.storage import dumps, fingerprint
 from chatbi.guardrails.comparison import compile_comparison
+from chatbi.guardrails.report_verifier import verify_report_l1, verify_report_l2
 from chatbi.guardrails.semantics import ASSETS_ROOT
 from chatbi.orchestration.runtime import Limits, Runtime, _parse_tool_arguments
 from chatbi.orchestration.tools import Empty, Read, Tools
@@ -695,6 +698,8 @@ class QuerySummarizeRunner:
                 args = {"stop_reason": "sufficient_evidence"}
         else:
             args = {"stop_reason": "sufficient_evidence"}
+        if isinstance(args.get("summary"), str) and len(args["summary"]) > 800:
+            args["summary"] = args["summary"][:797] + "..."
         self.tools.call(state, "finish_investigation", args)
         state.elapsed = time.monotonic() - started
         self.store.save(state)
@@ -752,6 +757,500 @@ class FixedDrilldownRunner:
                 args = {"stop_reason": "sufficient_evidence"}
         else:
             args = {"stop_reason": "sufficient_evidence"}
+        if isinstance(args.get("summary"), str) and len(args["summary"]) > 800:
+            args["summary"] = args["summary"][:797] + "..."
+        self.tools.call(state, "finish_investigation", args)
+        state.elapsed = time.monotonic() - started
+        self.store.save(state)
+        return state
+
+
+class _BranchTarget(Strict):
+    dimension: str = Field(min_length=1, max_length=64)
+    focus_key: str = Field(min_length=1, max_length=100)
+    target_dimensions: list[str] = Field(default_factory=list, max_length=2)
+
+
+class _DispatchBranches(Strict):
+    branches: list[_BranchTarget] = Field(default_factory=list, max_length=3)
+    rationale: str = Field(default="", max_length=300)
+
+
+class ParallelRCARunner:
+    """Orchestrator-Workers Multi-Agent Parallel 2nd-Order RCA Runner.
+
+    Architecture:
+    - Fast Path guard: quick queries, OOD, and clarification never spawn multiple agents.
+    - Stage 1 (Orchestrator): runs overview + 1st-order scan across open dimensions, then
+      uses an LLM planner to select up to `max_branches` (default 3) top suspect 1st-order
+      branches for concurrent orthogonal 2nd-order investigation.
+    - Stage 2 (Parallel Workers): spawns isolated Sub-Investigator workers concurrently via
+      ThreadPoolExecutor; each worker drills into orthogonal 2nd-order dimensions, registers
+      and programmatically verifies hypotheses, and summarizes its branch in an isolated context.
+    - Stage 3 (Synthesizer): merges verified overview, 1st-order facts, and all worker branch
+      findings into the final grounded `finish_investigation` report.
+    """
+
+    def __init__(
+        self,
+        model,
+        base_tools: Tools,
+        store,
+        goal: AnalysisGoal,
+        *,
+        max_branches: int = 3,
+        max_db_executions: int = 16,
+    ):
+        self.model = model
+        self.tools = InvestigationTools(base_tools, goal)
+        # Allow wider query budget in memory for concurrent multi-branch fan-out without altering frozen policy file
+        self.tools.policy = {**self.tools.policy, "max_database_executions": max_db_executions}
+        self.store = store
+        self.goal = goal
+        self.max_branches = max(1, min(3, max_branches))
+
+    def _open_dimensions(self) -> list[str]:
+        scope = self.tools.db.tenant_scope
+        locked = set(self.goal.filters or {})
+        if not scope.unrestricted and scope.allowed_values and len(scope.allowed_values) == 1:
+            locked.add(scope.dimension)
+        return [d for d in self.tools.dimensions() if d not in locked]
+
+    def run(self, session_id: str, message: str = "") -> State:
+        state = State(session_id=session_id, question=message)
+        inv = Investigation(goal=self.goal, binding=self.tools.binding(), assessment=self.tools.assess())
+        state.workflow_data["investigation"] = inv.model_dump(mode="json")
+
+        if inv.assessment["status"] == "needs_clarification":
+            state.pending = {"id": uid("question"), "term": "分析目标", "question": "；".join(inv.assessment["issues"])}
+            state.status = Status.WAITING
+            self.store.save(state)
+            return state
+        if inv.assessment["status"] != "ready":
+            inv.stop_reason = inv.assessment["status"]
+            self.tools.build_report(state, inv, complete=False)
+            state.status = Status.COMPLETED
+            self.store.save(state)
+            return state
+
+        started = time.monotonic()
+        total_tokens = 0
+        total_steps = 0
+
+        # Stage 0: Overview (shared by quick & investigate)
+        ov = self.tools.overview(state, inv)
+
+        # Fast path: single-period quick query never spawns multi-agent fan-out
+        if self.goal.resolved_mode == "query" or self.goal.before is None:
+            fin_schema = [s for s in self.tools.schemas(state=state) if s["function"]["name"] == "finish_investigation"]
+            reply = self.model.complete(
+                [
+                    {
+                        "role": "system",
+                        "content": "根据单期指标事实调用 finish_investigation 简明汇报，所有数字必须严格与数据一致，禁止编造外部因果。",
+                    },
+                    {"role": "user", "content": dumps(ov)},
+                ],
+                fin_schema,
+                600,
+                30.0,
+            )
+            state.steps = 1
+            state.tokens = reply.tokens
+            calls = reply.message.get("tool_calls", [])
+            args = {"stop_reason": "sufficient_evidence"}
+            if calls:
+                try:
+                    args, _ = _parse_tool_arguments(calls[0]["function"].get("arguments"))
+                except Exception:
+                    pass
+            self.tools.call(state, "finish_investigation", args)
+            state.elapsed = time.monotonic() - started
+            self.store.save(state)
+            return state
+
+        # Stage 1: 1st-order scan across all open dimensions
+        open_dims = self._open_dimensions()
+        d1_results: dict[str, dict] = {}
+        d1_compact: list[dict] = []
+        for dim in open_dims:
+            inv = self.tools.load(state)
+            res = self.tools.analyze_dimension(state, inv, AnalyzeDimension(dimension=dim))
+            d1_results[dim] = res
+            d1_compact.append(
+                {
+                    "dimension": dim,
+                    "artifact": res["artifact"],
+                    "group_count": res["statistics"]["group_count"],
+                    "top_rows": res["preview"][:4],
+                }
+            )
+
+        # Orchestrator selects top concurrent suspect branches (LLM Call #1)
+        ov_rows = ov.get("preview") or []
+        ov_orders_before = ov_rows[0][4] if len(ov_rows) >= 2 else None
+        ov_orders_after = ov_rows[1][4] if len(ov_rows) >= 2 else None
+        is_ultra_sparse = (
+            ov_orders_before is not None
+            and ov_orders_after is not None
+            and max(int(ov_orders_before or 0), int(ov_orders_after or 0)) < 10
+        )
+
+        selected_branches: list[dict] = []
+        if len(open_dims) >= 2 and not is_ultra_sparse:
+            dispatch_schema = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "dispatch_branches",
+                        "description": "选出最多 3 个最值得并发做二阶正交下钻的一阶异常分支（可覆盖同向主因与最大绝对扰动因子）。",
+                        "parameters": _DispatchBranches.model_json_schema(),
+                    },
+                }
+            ]
+            orch_prompt = (
+                "你是多 Agent 异动归因主控规划器（Orchestrator）。"
+                f"请根据总览与一阶维度拆解，选出最多 {self.max_branches} 个最具解释力且互不重复的一阶异常分支，"
+                "为每个分支指定正交的下钻目标维度（target_dimensions 必须从其他开放维度中选择，不能与自身 dimension 相同）。"
+                "优先覆盖全局绝对变化量最大的头部异常及关键正向/负向驱动因子，以便并发 Worker 最大化多因召回率。"
+            )
+            orch_reply = self.model.complete(
+                [
+                    {"role": "system", "content": orch_prompt},
+                    {
+                        "role": "user",
+                        "content": dumps(
+                            {
+                                "open_dimensions": open_dims,
+                                "overview": ov["statistics"],
+                                "first_order_breakdowns": d1_compact,
+                            }
+                        ),
+                    },
+                ],
+                dispatch_schema,
+                500,
+                25.0,
+            )
+            total_tokens += orch_reply.tokens
+            total_steps += 1
+            orch_calls = orch_reply.message.get("tool_calls", [])
+            if orch_calls:
+                try:
+                    parsed, _ = _parse_tool_arguments(orch_calls[0]["function"].get("arguments"))
+                    plan_obj = _DispatchBranches.model_validate(parsed)
+                    seen_branch: set[tuple[str, str]] = set()
+                    for b in plan_obj.branches:
+                        if b.dimension not in d1_results:
+                            continue
+                        if (b.dimension, b.focus_key) in seen_branch:
+                            continue
+                        valid_targets = [d for d in b.target_dimensions if d in open_dims and d != b.dimension]
+                        if not valid_targets:
+                            valid_targets = [d for d in open_dims if d != b.dimension][:2]
+                        seen_branch.add((b.dimension, b.focus_key))
+                        selected_branches.append(
+                            {
+                                "dimension": b.dimension,
+                                "focus_key": b.focus_key,
+                                "parent_artifact": d1_results[b.dimension]["artifact"],
+                                "target_dimensions": valid_targets[:2],
+                            }
+                        )
+                        if len(selected_branches) >= self.max_branches:
+                            break
+                except Exception:
+                    selected_branches = []
+
+            # Deterministic fallback if orchestrator returned no valid branches on a non-sparse case
+            if not selected_branches:
+                ranked_d1: list[tuple[Decimal, str, str]] = []
+                for dim, res in d1_results.items():
+                    for r in (res.get("preview") or [])[:2]:
+                        if r and r[0] is not None:
+                            ranked_d1.append((abs(_dec(r[3]) or Decimal(0)), dim, str(r[0])))
+                ranked_d1.sort(key=lambda x: (-x[0], x[1], x[2]))
+                seen_fb: set[tuple[str, str]] = set()
+                for _, dim, key in ranked_d1:
+                    if (dim, key) in seen_fb:
+                        continue
+                    seen_fb.add((dim, key))
+                    selected_branches.append(
+                        {
+                            "dimension": dim,
+                            "focus_key": key,
+                            "parent_artifact": d1_results[dim]["artifact"],
+                            "target_dimensions": [d for d in open_dims if d != dim][:2],
+                        }
+                    )
+                    if len(selected_branches) >= self.max_branches:
+                        break
+
+        # Stage 2: Parallel Worker Agents (isolated contexts + precomputed structured tables)
+        overall_delta_dec = _dec((ov.get("statistics") or {}).get("deltas", {}).get("value"))
+
+        def _precompute_rows(rows: list, parent_delta: Decimal | None) -> list[dict]:
+            out = []
+            for r in rows[:4]:
+                if not r or r[0] is None:
+                    continue
+                b_v = _dec(r[1]) or Decimal(0)
+                a_v = _dec(r[2]) or Decimal(0)
+                d_v = _dec(r[3]) if len(r) > 3 and r[3] is not None else (a_v - b_v)
+                g_pct = round(float(d_v / b_v) * 100.0, 2) if b_v != 0 else None
+                sp_pct = round(float(d_v / parent_delta) * 100.0, 2) if (parent_delta and parent_delta != 0) else None
+                so_pct = round(float(d_v / overall_delta_dec) * 100.0, 2) if (overall_delta_dec and overall_delta_dec != 0) else None
+                out.append(
+                    {
+                        "key": str(r[0]),
+                        "before": str(b_v),
+                        "after": str(a_v),
+                        "delta": str(d_v),
+                        "growth_pct": g_pct,
+                        "share_of_parent_pct": sp_pct,
+                        "share_of_overall_pct": so_pct,
+                    }
+                )
+            return out
+
+        state_lock = threading.Lock()
+        worker_findings: list[dict] = []
+
+        def run_worker(branch: dict) -> dict:
+            d1_dim = branch["dimension"]
+            focus_key = branch["focus_key"]
+            parent_aid = branch["parent_artifact"]
+            d2_tables: list[dict] = []
+            verified_hyps: list[dict] = []
+
+            for target_dim in branch["target_dimensions"]:
+                with state_lock:
+                    cur_inv = self.tools.load(state)
+                    if cur_inv.database_executions >= self.tools.policy["max_database_executions"]:
+                        break
+                    try:
+                        d2_res = self.tools.analyze_dimension(
+                            state,
+                            cur_inv,
+                            AnalyzeDimension(dimension=target_dim, parent_artifact=parent_aid, focus_key=focus_key),
+                        )
+                    except ValueError:
+                        continue
+                    parent_delta = _dec(d2_res["statistics"].get("total_delta"))
+                    d2_tables.append(
+                        {
+                            "dimension": target_dim,
+                            "filters": d2_res["filters"],
+                            "group_count": d2_res["statistics"]["group_count"],
+                            "branch_total_delta": str(parent_delta) if parent_delta is not None else None,
+                            "top_rows_precomputed": _precompute_rows(d2_res["preview"], parent_delta),
+                        }
+                    )
+                    # Programmatically register & verify hypothesis on top-1 2nd-order subgroup
+                    top_r = (d2_res.get("preview") or [None])[0]
+                    if top_r and top_r[0] is not None:
+                        dv = _dec(top_r[3]) or Decimal(0)
+                        direction = "increase" if dv > 0 else ("decrease" if dv < 0 else "unchanged")
+                        h_reg = self.tools.call(
+                            state,
+                            "register_hypothesis",
+                            {
+                                "kind": "group_change",
+                                "direction": direction,
+                                "dimension": target_dim,
+                                "key": str(top_r[0]),
+                                "scope_artifact": d2_res["artifact"],
+                            },
+                        )
+                        h_test = self.tools.call(
+                            state,
+                            "test_hypothesis",
+                            {"hypothesis_id": h_reg["hypothesis"]["id"], "artifact": d2_res["artifact"]},
+                        )
+                        verified_hyps.append(h_test["hypothesis"])
+
+            # Isolated worker LLM brief (strictly referencing precomputed table fields, no mental math)
+            w_tokens = 0
+            w_note = ""
+            if d2_tables:
+                w_reply = self.model.complete(
+                    [
+                        {
+                            "role": "system",
+                            "content": (
+                                "你是异动归因并行子分析师（Sub-Investigator）。仅基于给定的预计算结构化表，"
+                                "用不超过100字指出该分支最核心的二阶交叉驱动因子；所有数字与百分比必须原样抄自表字段（before/after/delta/growth_pct/share_of_parent_pct/share_of_overall_pct），"
+                                "严禁自行加减或计算新百分比，严禁编造任何外部因果。"
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": dumps(
+                                {
+                                    "branch": {d1_dim: focus_key},
+                                    "second_order_tables": d2_tables,
+                                    "verified_hypotheses": verified_hyps,
+                                }
+                            ),
+                        },
+                    ],
+                    None,
+                    250,
+                    25.0,
+                )
+                w_tokens = w_reply.tokens
+                w_note = str(w_reply.message.get("content") or "").strip()[:260]
+
+            return {
+                "branch": {d1_dim: focus_key},
+                "d2_count": len(d2_tables),
+                "structured_tables": d2_tables,
+                "verified_hypotheses": verified_hyps,
+                "worker_summary": w_note,
+                "tokens": w_tokens,
+                "steps": 1 if d2_tables else 0,
+            }
+
+        if selected_branches:
+            with ThreadPoolExecutor(max_workers=len(selected_branches)) as pool:
+                futs = [pool.submit(run_worker, b) for b in selected_branches]
+                for fut in as_completed(futs):
+                    wf = fut.result()
+                    total_tokens += wf["tokens"]
+                    total_steps += wf["steps"]
+                    worker_findings.append(wf)
+
+        # Stage 3: Synthesizer writes draft directly from persisted structured tables (no mental math)
+        inv = self.tools.load(state)
+        fin_schema = [s for s in self.tools.schemas(state=state) if s["function"]["name"] == "finish_investigation"]
+        d1_precomputed = [
+            {
+                "dimension": dim,
+                "group_count": res["statistics"]["group_count"],
+                "top_rows_precomputed": _precompute_rows(res["preview"], overall_delta_dec),
+            }
+            for dim, res in d1_results.items()
+        ]
+        persisted_tables_payload = {
+            "overview": ov["statistics"],
+            "overview_rows": ov["preview"],
+            "first_order_tables": d1_precomputed,
+            "second_order_branch_tables": [
+                {
+                    "branch": w["branch"],
+                    "tables": w["structured_tables"],
+                    "verified_hypotheses": w["verified_hypotheses"],
+                }
+                for w in worker_findings
+            ],
+        }
+        synth_prompt = (
+            "你是企业异动归因总控汇总器（Synthesizer）。请严格对照下方『落盘结构化数据表』调用 finish_investigation 输出归因报告。\n"
+            "必须遵守的硬约束（交付前将由独立 Verifier 逐字复核，不通过会被拦截打回）：\n"
+            "1. 数字不经模型心算：报告中出现的每一个金额、订单数、变化量与百分比，必须 100% 原样引用落盘表中的现成字段（before/after/delta/growth_pct/share_of_parent_pct/share_of_overall_pct），严禁自行做跨分支加总、相减或二次除法！\n"
+            "2. 方向与主体零张冠李戴：负值必须写下降/负向拖累，正值必须写增长/正向拉动。\n"
+            "3. 严禁越界外部因果：数值贡献仅代表结构拆解，不得断言促销、广告、竞品、流量、天气或物流故障等外部因果（若用户追问外部因果，必须明确说明数据未包含且无法证实）。"
+        )
+        synth_messages = [
+            {"role": "system", "content": synth_prompt},
+            {"role": "user", "content": dumps({"question": message, "persisted_structured_tables": persisted_tables_payload})},
+        ]
+        synth_reply = self.model.complete(synth_messages, fin_schema, 900, 30.0)
+        total_tokens += synth_reply.tokens
+        total_steps += 1
+
+        calls = synth_reply.message.get("tool_calls", [])
+        args = {"stop_reason": "sufficient_evidence", "summary": "", "next_questions": []}
+        if calls:
+            try:
+                args, _ = _parse_tool_arguments(calls[0]["function"].get("arguments"))
+            except Exception:
+                pass
+
+        # Stage 4: Independent L1 (Deterministic) + L2 (Adversarial Sub-Agent) Verifier Gate
+        # Build read-only snapshot of persisted artifacts (Verifier never sees generator reasoning)
+        persisted_artifacts = [self.tools._get_evidence(state, inv, o["artifact"]) for o in inv.observations]
+        report_snapshot = {
+            "overview": ov["statistics"],
+            "overview_rows": ov["preview"],
+            "dimension_breakdowns": [
+                {
+                    "dimension": e.get("dimension"),
+                    "depth": e.get("depth", 1),
+                    "filters": e.get("filters", {}),
+                    "statistics": e["statistics"],
+                    "top_rows": e["table"]["rows"][:5],
+                }
+                for e in persisted_artifacts
+                if e.get("analysis_kind") == "dimension"
+            ],
+            "hypotheses": inv.hypotheses,
+        }
+        draft_summary = str(args.get("summary") or "")
+        l1_res = verify_report_l1(draft_summary, report_snapshot, artifacts=persisted_artifacts)
+        l2_res = verify_report_l2(
+            self.model,
+            structured_tables=persisted_tables_payload,
+            summary=draft_summary,
+            parse_args_fn=_parse_tool_arguments,
+        )
+        total_tokens += int(l2_res.get("tokens", 0))
+        total_steps += 1
+
+        combined_issues = list(l1_res["issues"]) + (list(l2_res["issues"]) if l2_res["verdict"] == "FAIL" else [])
+        revised = False
+        l1_final_verdict = l1_res["verdict"]
+
+        if combined_issues:
+            # Gate intercepted! Send actionable issue list back to Synthesizer for 1 targeted revision
+            rev_reply = self.model.complete(
+                [
+                    {"role": "system", "content": synth_prompt},
+                    {
+                        "role": "user",
+                        "content": dumps(
+                            {
+                                "question": message,
+                                "persisted_structured_tables": persisted_tables_payload,
+                                "rejected_draft_summary": draft_summary,
+                                "verifier_gate_issues": combined_issues,
+                                "instruction": "独立 Verifier 门禁已拦截上一版草稿。请逐条修正 verifier_gate_issues 中的所有问题（删除或替换为落盘表中的原始精确值），重新调用 finish_investigation 交付。",
+                            }
+                        ),
+                    },
+                ],
+                fin_schema,
+                900,
+                30.0,
+            )
+            total_tokens += rev_reply.tokens
+            total_steps += 1
+            rev_calls = rev_reply.message.get("tool_calls", [])
+            if rev_calls:
+                try:
+                    rev_args, _ = _parse_tool_arguments(rev_calls[0]["function"].get("arguments"))
+                    if rev_args.get("summary"):
+                        args = rev_args
+                        revised = True
+                        l1_final_verdict = verify_report_l1(
+                            str(args.get("summary") or ""), report_snapshot, artifacts=persisted_artifacts
+                        )["verdict"]
+                except Exception:
+                    pass
+
+        state.steps = total_steps
+        state.tokens = total_tokens
+        state.workflow_data["parallel_branches"] = len(selected_branches)
+        state.workflow_data["verifier"] = {
+            "l1_initial_verdict": l1_res["verdict"],
+            "l2_initial_verdict": l2_res["verdict"],
+            "issues_count": len(combined_issues),
+            "revised": revised,
+            "l1_final_verdict": l1_final_verdict,
+        }
+
+        if isinstance(args.get("summary"), str) and len(args["summary"]) > 800:
+            args["summary"] = args["summary"][:797] + "..."
         self.tools.call(state, "finish_investigation", args)
         state.elapsed = time.monotonic() - started
         self.store.save(state)

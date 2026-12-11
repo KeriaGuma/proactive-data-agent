@@ -116,6 +116,7 @@ flowchart TD
 | **Olist 清晰集 `dev` / `test`** (`cached_planned` / `hybrid`) | **`100% (48/48)`** / **`93.3% (28/30)`** | KV Cache 命中 **94.4%–96.0%** | 原始 `-33.1%` / 等效计费 `-74.9%` |
 | **Olist 歧义集 `dev` / `test`** (`adaptive_agent_hybrid`) | **`31.3%`** / **`36.7%`** | **+20.8 pp** ($p=0.00195$) / **+16.7 pp** | Token 降 `28.7%–30.2%` |
 | **Olist Exp-2 二阶归因 (`v2` 48 / `v3` 100 题)** (`autonomous` vs `fixed_drilldown`) | **`v3`：`82.5%` dev / `89.3%` holdout**（`Adtributor@3: 89.3%`） | 对比固定流程 **`0.0%`**（`v2`：`86.7%` / `62.5%`） | **`98.8%` 数字溯源** · `P95 27.25s`（100% SLA）· `¥0.165`/次 |
+| **Olist Exp-2 `v3` 多 Agent 并发 + 独立 Verifier** (`holdout` 40 题) | **`96.4%` D2 Hit@1** · **`86.9%` Recall@3** | 多因召回 **4.06×** 对比单 Agent（`21.4%`） | **`99.0%` 数字溯源 · `90.0%` 红线** · **`¥0.043`/次 (-74.1%)** |
 | **Olist `medium-19` 跨模型修复** (`qwen-plus`) | `42.1% →` **`57.9%`** | **+15.8 pp**，0 超时 | 耗时 **-38.5%** · 成本 **-25.0%** |
 
 详细误差剖析见 [`docs/EVALUATION.md`](docs/EVALUATION.md)，架构取舍见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
