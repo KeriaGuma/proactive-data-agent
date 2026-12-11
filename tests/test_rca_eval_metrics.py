@@ -177,6 +177,7 @@ def test_parse_tool_arguments_repairs_escaped_single_quote_and_missing_brace():
 
 
 def test_parallel_rca_runner_fast_path_and_concurrent_fanout(tmp_path):
+    import importlib.util
     import json
     from types import SimpleNamespace
     from chatbi.contracts import AnalysisGoal, Status
@@ -185,6 +186,13 @@ def test_parallel_rca_runner_fast_path_and_concurrent_fanout(tmp_path):
     from chatbi.guardrails.semantics import ASSETS_ROOT, PROJECT_ROOT, Catalog
     from chatbi.orchestration.investigation import ParallelRCARunner
     from chatbi.orchestration.tools import Tools
+
+    _seed_spec = importlib.util.spec_from_file_location("seed_demo", PROJECT_ROOT / "scripts/seed_demo.py")
+    assert _seed_spec and _seed_spec.loader
+    _seed_mod = importlib.util.module_from_spec(_seed_spec)
+    _seed_spec.loader.exec_module(_seed_mod)
+    db_file = tmp_path / "demo_parallel_rca.duckdb"
+    _seed_mod.seed_demo_warehouse(db_file, overwrite=True)
 
     class DummyModel:
         def __init__(self):
@@ -226,7 +234,7 @@ def test_parallel_rca_runner_fast_path_and_concurrent_fanout(tmp_path):
 
     cat = Catalog()
     store = Store(tmp_path / "state.sqlite")
-    db = Database(str(PROJECT_ROOT / "var/olist.duckdb"), rls_policies=cat.rls_policies)
+    db = Database(str(db_file), rls_policies=cat.rls_policies)
     tools = Tools(db, cat, store, knowledge_dir=ASSETS_ROOT / "knowledge", enable_cache=False)
 
     goal = AnalysisGoal.model_validate(
