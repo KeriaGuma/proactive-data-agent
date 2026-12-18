@@ -150,6 +150,19 @@
 
 *(注：生产加固配置在 24 题中自动剪枝 10 次 >30 列真实宽表并动态收窄表数 `15.2 → 13.8`，在 **0 召回损失** 下再省 **20.7% Token**；盲问无库名场景下亦在保持 `66.7%` 全表集召回不变的同时将 Token 从 `1,164` 压至 `916`（−21.3%）。)*
 
+**30 库 432 表动态分层检索 × 服务端 Prefix KV Cache 四代对照消融（同 24 题、`qwen-plus`、生产分层检索，存档于 [`spider2-lite-e2e-prod-rag-cache.json`](../evaluation/results/spider2-lite-e2e-prod-rag-cache.json)、[`spider2-lite-e2e-prod-rag-explicit-cache.json`](../evaluation/results/spider2-lite-e2e-prod-rag-explicit-cache.json)、[`spider2-lite-e2e-prod-rag-explicit-cache-v2.json`](../evaluation/results/spider2-lite-e2e-prod-rag-explicit-cache-v2.json)、[`spider2-lite-e2e-prod-rag-tiered-cache-v3.json`](../evaluation/results/spider2-lite-e2e-prod-rag-tiered-cache-v3.json)）**：
+
+| 阶段 | 核心架构改造（`scripts/eval_spider2_e2e.py`） | 全链路 KV Cache 命中率 | 首步（Step 1）跨题命中 | 后续多轮步（Step 2–8） | 平均延迟 | Official EX |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **Baseline** | 默认隐式缓存 + 末步 Tool Masking 删改 `tools` | `22.16%` | `2.64%` | `25.35%` | `14.66s` | `20.8% (5/24)` |
+| **V1（`--explicit-cache`）** | 滑动显式断点（`cache_control: ephemeral`）+ 全程不可变 Tool Schema | `65.83%` | `0.00%` | `77.10%` | `14.10s` | `29.2% (7/24)` |
+| **V2（帕累托最优）** | **+ Schema 移至 Question 前并按字典序排序 + Strict Append-Only + 同库聚簇调度** | **`68.61%`**（**3.1×**） | `6.78%`（峰值 **`98.0%`**） | **`79.10%`**（峰值 **`96.5%`**） | `14.12s` | **`33.3% (8/24)`** |
+| **V3（`--tiered-schema-cache`）** | + 二层静态 Tier-1 核心骨架前缀 + Tier-2 长尾增量/`get_table_ddl` 工具 | **`72.16%`** | **`19.09%`**（**同库热查询 8/8 命中**） | **`81.49%`** | **`12.59s`**（−14.1%） | `16.7% (4/24)` |
+
+- **核心工程结论（精度–缓存帕累托拐点）**：
+  1. **严禁中途删改 `tools` Schema 与插入临时幽灵消息**：Baseline 仅 `22.16%` 源于云端多副本隐式缓存漂移与末步修改 `active_tools` 击穿前缀；启用滑动显式断点 + 不可变工具 + 字典序前置 + Strict Append-Only 后，V2 将动态检索缓存命中直接拉升 **3.1 倍至 `68.61%`**（后续多轮 **`79.10%`**），且 Official EX 同步提升至 **`33.3% (8/24)`**。
+  2. **二层静态核心前缀（V3）的收益与代价**：V3 使 8 道同库热查询全部实现 Step 1 跨题缓存命中（热查询全链路达 **`81.1%`**、峰值 **`88.9%`**，平均延迟降 `14.1%`），但强行预塞与问题无关的静态核心表并新增工具稀释了模型注意力，导致 EX 回落至 `16.7%`。因此生产选型为：**高频固定主库采用静态前缀（如 Olist 实测 `94.4%–96.0%`），跨多库动态检索采用 V2 作为精度与成本的帕累托最优点**。
+
 ### 5.2 阿里云百炼跨模型分层实测与 McNemar 显著性检验（`dev-clear`）
 
 在阿里云百炼同一平台下通过 [scripts/eval_model_routing.py](../scripts/eval_model_routing.py) 按难度分层配对评测 `qwen-flash`、`qwen-plus`、`qwen-max`（存档于 [`model-routing-pareto-summary.json`](../evaluation/results/model-routing-pareto-summary.json)、[`model-routing-medium19-summary.json`](../evaluation/results/model-routing-medium19-summary.json)、[`model-routing-hard12-summary.json`](../evaluation/results/model-routing-hard12-summary.json)）：

@@ -42,7 +42,7 @@
 | **1. Mid-turn model switching backfires (`37.5%`)** | Escalating `flash → max` mid-turn dropped accuracy to `37.5%` (vs `87.5%` single `qwen-plus`) due to silent semantic errors, **anchoring bias** on dirty intermediate outputs, and KV cache invalidation. | Use **task-level 3-layer routing + Clean-Slate full-turn retry** (`+15.8 pp`, `-38.5%` latency, `-25%` cost on `medium-19`). |
 | **2. Blindly Pushing offline semantics hurts strong models (`-14.3 pp`)** | Pre-injecting offline Verifiable RSI semantics (Push) dropped `qwen4-max` from `71.4%` (`15/21`) to `57.1%` (`12/21`) via `+32.5%` context tax and premature stopping. | Switch to **progressive Pull** (`~50`-token index + `lookup_verified_semantics` tool): `-20.1%` per-step load, `0` degradation. |
 | **3. Autonomous agents beat fixed workflows on 2nd-order RCA (`89.3%` vs `0%`)** | On Exp-2 (`v2` 48 tasks & `v3` 100 temporal-split tasks), fixed drilldown achieved `100%` 1st-order recall but **`0%`** 2nd-order cross-dimension recall; hypothesis-driven `InvestigationRuntime` hit **`82.5%` dev / `89.3%` holdout** (`Adtributor@3: 89.3%`) with fewer DB queries (`5.57` vs `6.47`) and `100%` 30s SLA compliance. | Reserve autonomous loops for tasks where deterministic workflows have a proven capability gap; route simple KPIs to the deterministic Fast Path. |
-| **4. Static Prefix Caching yields `94.4%–96.0%` KV Cache hit** | Pinning static schema/policy prefixes and deferring dynamic RAG (`cached_planned`) achieved **`100% (48/48)`** dev clear accuracy (`93.3%` holdout) and cut effective billed tokens by `58.1%–74.9%`. | Never mutate prompt prefixes turn-by-turn; design retrieval injection around prefix-cache preservation. |
+| **4. Static Prefix Caching (`94.4%–96.0%`) & Dynamic 432-Table Cache (`22.2% → 68.6%`)** | Pinning static schema/policy prefixes on Olist hit **`94.4%–96.0%`** KV Cache (`100%` dev clear, `-74.9%` billed tokens). On 30-DB 432-table dynamic RAG (`qwen-plus`, 24 tasks), replacing implicit caching + mutating tool masks (**`22.2%`**) with **sliding explicit breakpoints (`cache_control: ephemeral`) + immutable tool schema + lexicographical schema-first ordering + strict append-only (V2)** jumped hit rate **3.1×** to **`68.6%`** (`79.1%` multi-turn, EX `20.8% → 33.3%`). Two-tier static core prefixes (V3) pushed warm-DB hits to **`81.1%`** (peak `88.9%`) but diluted EX to `16.7%`. | Keep static prefixes for hot core DBs (`94.4%–96.0%`); for multi-DB dynamic RAG use **V2 (sliding explicit cache + immutable tools + deterministic schema-first ordering)** as the accuracy–cache Pareto optimum. |
 
 ---
 
@@ -108,6 +108,7 @@ flowchart TD
 | Benchmark & Arm | Primary Metric | Strict / Delta | Efficiency & Cost |
 | :--- | :---: | :---: | :--- |
 | **Spider 2.0-Lite 432-Table Retrieval** (30 DBs) | **95.8%** Full-Set / **98.7%** Single-Table | **+29.1 pp** vs Flat Top-10 | `27,255 → 872` tokens (**-96.8%**) |
+| **Spider 2.0-Lite 432-Table Dynamic Prefix Cache** (24 tasks, `qwen-plus`) | **`68.6%`** Full / **`79.1%`** Multi-Turn (V2) | **3.1×** vs `22.2%` baseline (`33.3%` vs `20.8%` EX) | V3 warm-DB **`81.1%`** (peak `88.9%`), `-14.1%` lat |
 | **Spider 2.0-Lite Local-135** (`qwen4-max`, Thinking OFF) | `57.0%` (`77/135`) Official EX | `45.9%` (`62/135`) Strict EX | `5.13` steps · `17.81s` · `¥6.92` |
 | **Spider 2.0-Lite Local-135** (`qwen4-max`, Streaming Thinking) | **`66.7%` (`90/135`) Official EX** | **`57.8%` (`78/135`) Strict** (**+9.7 pp**, $p=0.0072$) | **`4.33` steps** · `23.18s` · `¥7.19` (+3.9%) · `99.3%` exec |
 | **Olist Clear `dev` / `test`** (`cached_planned` / `hybrid`) | **`100% (48/48)`** / **`93.3% (28/30)`** | KV Cache hit **94.4%–96.0%** | `-33.1%` raw / `-74.9%` billed tokens |
@@ -127,7 +128,7 @@ Full breakdowns, error taxonomy, and statistical tests: [`docs/EVALUATION.md`](d
 python3.12 -m venv .venv
 .venv/bin/pip install -e ".[test]"
 
-# 2. Run all 70 offline unit, architectural isolation, and AST red-team tests
+# 2. Run all 78 offline unit, architectural isolation, and AST red-team tests
 .venv/bin/pytest -q
 
 # 3. Seed the high-fidelity demo DuckDB warehouse in 1 second
@@ -169,7 +170,7 @@ Open `http://127.0.0.1:8010` to trigger proactive anomaly scanning, inspect 2nd-
 │   │   ├── orchestration/          # Controllable ReAct, Ambiguity Gate, InvestigationRuntime, Skills
 │   │   └── proactive/              # Resident Watchdog, Subspace Spotlight & deep research
 │   └── chatbi_eval/                # Subprocess-isolated evaluator & statistical testing
-└── tests/                          # 70 offline unit, isolation & AST adversarial tests
+└── tests/                          # 78 offline unit, isolation & AST adversarial tests
 ```
 
 ## License

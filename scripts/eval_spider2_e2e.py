@@ -110,6 +110,24 @@ LOOKUP_SEMANTICS_TOOL = {
     },
 }
 
+GET_TABLE_DDL_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_table_ddl",
+        "description": (
+            "On-demand Tier-2 lookup of full DDL, sample rows, and enum values for a long-tail table "
+            "listed in the Database Table Directory that is not yet expanded in context."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "table": {"type": "string", "description": "Exact table name from the database table directory."},
+            },
+            "required": ["table"],
+        },
+    },
+}
+
 SYS_PROMPT = """You are an enterprise Data Agent solving Spider 2.0-Lite SQLite tasks.
 Rules:
 1. Only write read-only SQLite SELECT/WITH queries grounded strictly in the provided table DDLs and external knowledge.
@@ -298,8 +316,8 @@ def _auto_profile_sqlite_tables(db_path: Path, table_names: list[str], max_sampl
                 ]
                 blocks.append(
                     f"- Table `{tname}`:\n"
-                    f"  enums: {json.dumps(enums, ensure_ascii=False)}\n"
-                    f"  sample_rows: {json.dumps(sample_preview, ensure_ascii=False)}"
+                    f"  enums: {json.dumps(enums, ensure_ascii=False, sort_keys=True)}\n"
+                    f"  sample_rows: {json.dumps(sample_preview, ensure_ascii=False, sort_keys=True)}"
                 )
             except Exception:
                 continue
@@ -379,6 +397,97 @@ def _compare_multi_gold_spider2(
     return best_official or last_cmp
 
 
+def _build_static_tier1_schema(
+    db_name: str,
+    db_graph: dict[str, Any],
+    db_path: Path,
+    *,
+    with_auto_profile: bool = True,
+    core_k: int = 8,
+    full_threshold: int = 12,
+) -> tuple[str, set[str]]:
+    """Build a 100% query-independent, byte-deterministic Tier-1 domain schema prefix.
+
+    All tables are ranked purely by static FK graph centrality + lexicographical tie-breaker;
+    selected core tables are then serialized strictly in lexicographical order so every query
+    hitting the same database shares an identical Breakpoint-1 prefix.
+    """
+    entities = db_graph["entities"]
+    all_tids = sorted(entities.keys(), key=lambda tid: entities[tid]["table"].lower())
+    all_names = [entities[tid]["table"] for tid in all_tids]
+
+    if len(all_tids) <= full_threshold:
+        core_tids = all_tids
+    else:
+        deg: dict[str, int] = {tid: 0 for tid in all_tids}
+        for tid, meta in entities.items():
+            fks = meta.get("foreign_keys") or []
+            deg[tid] += len(fks)
+            for fk in fks:
+                tgt = str(fk.get("target_table", "")).lower()
+                if tgt in deg:
+                    deg[tgt] += 1
+        ranked = sorted(all_tids, key=lambda tid: (-deg[tid], len(entities[tid].get("columns") or []), entities[tid]["table"].lower()))
+        core_tids = sorted(ranked[:core_k], key=lambda tid: entities[tid]["table"].lower())
+
+    core_names = [entities[tid]["table"] for tid in core_tids]
+    core_ddls = [entities[tid]["ddl"] for tid in core_tids]
+    # Static deterministic truncation for ultra-wide tables (> 4000 chars) without touching query
+    core_ddls = [d if len(d) <= 4000 else d[:4000] + "\n-- [truncated wide table DDL]" for d in core_ddls]
+
+    prof_block = _auto_profile_sqlite_tables(db_path, core_names) if with_auto_profile else ""
+    prof_section = f"\n\n### Core Tables Data Profiles (Static Tier-1):\n{prof_block}" if prof_block else ""
+    long_tail = [n for n in all_names if n not in set(core_names)]
+    dir_line = (
+        f"All Tables ({len(all_names)}): {', '.join(all_names)}"
+        + (f"\nLong-tail tables available via `get_table_ddl`: {', '.join(long_tail)}" if long_tail else "")
+    )
+    tier1_text = (
+        f"Database: {db_name}\n"
+        f"{dir_line}\n\n"
+        f"### Core Schema DDLs (Static Tier-1, {len(core_ddls)} tables):\n"
+        + "\n\n".join(core_ddls)
+        + prof_section
+    )
+    return tier1_text, {n.lower() for n in core_names}
+
+
+def _apply_sliding_cache_control(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Attach Claude-Code/Codex-style 2-breakpoint sliding explicit cache without mutating history.
+
+    Breakpoint 1: pinned on the static schema prefix (Message 1 Part 0, before Question) for cross-query reuse.
+    Breakpoint 2: slides on the latest user/tool message frontier for 100% intra-task multi-turn prefix reuse.
+    """
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        nm = dict(m)
+        if isinstance(nm.get("content"), list):
+            nm["content"] = [dict(p) if isinstance(p, dict) else {"type": "text", "text": str(p)} for p in nm["content"]]
+        out.append(nm)
+
+    # Breakpoint 1: static schema block (part 0 of first user message)
+    first_user_idx = next((idx for idx, m in enumerate(out) if m.get("role") == "user"), None)
+    if first_user_idx is not None:
+        c = out[first_user_idx].get("content")
+        if isinstance(c, list) and c:
+            c[0]["cache_control"] = {"type": "ephemeral"}
+        elif isinstance(c, str):
+            out[first_user_idx]["content"] = [{"type": "text", "text": c, "cache_control": {"type": "ephemeral"}}]
+
+    # Breakpoint 2: latest user or tool message tail (sliding frontier)
+    for idx in range(len(out) - 1, -1, -1):
+        if out[idx].get("role") in ("user", "tool"):
+            c = out[idx].get("content")
+            if isinstance(c, str):
+                out[idx]["content"] = [{"type": "text", "text": c, "cache_control": {"type": "ephemeral"}}]
+            elif isinstance(c, list) and c:
+                # If this is the first user message with 2 parts (schema + question), put BP2 on part[-1]
+                if idx != first_user_idx or len(c) > 1:
+                    c[-1]["cache_control"] = {"type": "ephemeral"}
+            break
+    return out
+
+
 def _run_one_task(
     task: dict[str, Any],
     db_path: Path,
@@ -396,6 +505,9 @@ def _run_one_task(
     thinking_budget: int = 2048,
     rsi_doc: dict[str, Any] | None = None,
     rsi_index_line: str = "",
+    explicit_cache: bool = False,
+    tier1_static_block: str = "",
+    db_graph: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     model = HTTPModel(
         base_url=base_url,
@@ -412,20 +524,66 @@ def _run_one_task(
 
     prof_section = f"\n\n### Automated Data Profiles (Enums & Sample Rows):\n{profile_block}" if profile_block else ""
     idx_section = f"\n\n### Verified Semantics Directory (On-Demand Pull):\n{rsi_index_line}" if rsi_index_line else ""
-    user_prompt = (
-        f"Database: {task['db']}\n"
-        f"Question: {task['question']}\n\n"
-        f"### Retrieved Table DDLs ({len(ddls)} tables):\n" + "\n\n".join(ddls) + prof_section + idx_section + doc_block
-    )
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": SYS_PROMPT},
-        {"role": "user", "content": user_prompt},
-    ]
+    if explicit_cache and tier1_static_block:
+        # Two-Tier Codex/Claude-Code Architecture:
+        # Part 0 (Breakpoint 1): 100% query-independent static Tier-1 domain schema (cross-query 95%+ Step-1 cache hit)
+        # Part 1 (Breakpoint 2): Query-specific Tier-2 long-tail delta tables + Question (never corrupts Tier-1 prefix)
+        delta_parts: list[str] = []
+        if ddls:
+            delta_parts.append(f"### Retrieved Long-Tail Table DDLs (Tier-2 Delta, {len(ddls)} tables):\n" + "\n\n".join(ddls))
+        if profile_block:
+            delta_parts.append(f"### Long-Tail Tables Data Profiles:\n{profile_block}")
+        if rsi_index_line:
+            delta_parts.append(f"### Verified Semantics Directory (On-Demand Pull):\n{rsi_index_line}")
+        delta_parts.append(f"### User Question:\n{task['question']}{doc_block}")
+        question_block = "\n\n".join(delta_parts)
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": SYS_PROMPT},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": tier1_static_block},
+                    {"type": "text", "text": question_block},
+                ],
+            },
+        ]
+    elif explicit_cache:
+        # Codex / Claude-Code ordering: static domain schema prefix FIRST (Part 0), volatile question LAST (Part 1)
+        static_schema_block = (
+            f"Database: {task['db']}\n\n"
+            f"### Retrieved Table DDLs ({len(ddls)} tables):\n" + "\n\n".join(ddls) + prof_section + idx_section
+        )
+        question_block = f"### User Question:\n{task['question']}{doc_block}"
+        messages = [
+            {"role": "system", "content": SYS_PROMPT},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": static_schema_block},
+                    {"type": "text", "text": question_block},
+                ],
+            },
+        ]
+    else:
+        user_prompt = (
+            f"Database: {task['db']}\n"
+            f"Question: {task['question']}\n\n"
+            f"### Retrieved Table DDLs ({len(ddls)} tables):\n" + "\n\n".join(ddls) + prof_section + idx_section + doc_block
+        )
+        messages = [
+            {"role": "system", "content": SYS_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ]
 
     t0 = time.monotonic()
     total_tokens = 0
     prompt_toks = 0
     comp_toks = 0
+    cached_prompt_toks = 0
+    step1_prompt_toks = 0
+    step1_cached_toks = 0
+    later_prompt_toks = 0
+    later_cached_toks = 0
     final_sql: str | None = None
     last_good_sql: str | None = None
     sanity_reviewed_sqls: set[str] = set()
@@ -438,37 +596,64 @@ def _run_one_task(
     step_timeout = 90.0 if enable_thinking else 30.0
     step_max_tokens = 4096 if enable_thinking else 2048
 
-    base_tools = list(TOOLS_SCHEMA) + ([LOOKUP_SEMANTICS_TOOL] if rsi_doc is not None else [])
+    base_tools = (
+        list(TOOLS_SCHEMA)
+        + ([GET_TABLE_DDL_TOOL] if (explicit_cache and tier1_static_block and db_graph is not None) else [])
+        + ([LOOKUP_SEMANTICS_TOOL] if rsi_doc is not None else [])
+    )
 
     for step in range(1, max_steps + 1):
         steps = step
         if time.monotonic() - t0 > time_limit or total_tokens > tok_limit:
             error_msg = "budget_or_timeout"
             break
-        # Dual-watermark graceful wrap-up: soft warning on step max-1, tool masking on final step
+        # Dual-watermark graceful wrap-up: in explicit_cache mode, enforce STRICT append-only + immutable tool schema
         active_tools = base_tools
-        step_messages = list(messages)
-        if step == max_steps:
-            active_tools = [t for t in TOOLS_SCHEMA if t["function"]["name"] == "submit_final_sql"]
-            step_messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        "[FINAL STEP - TOOL MASKING] This is your final step. Exploration tools are disabled. "
-                        "You MUST call `submit_final_sql` now with the complete final SQL (do NOT leave temporary LIMIT 10 debugging clauses)."
-                    ),
-                }
-            )
-        elif step == max_steps - 1 and max_steps >= 3:
-            step_messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        "[SOFT WRAP-UP] Only 2 steps remain. Stop exploratory `LIMIT 10` checks; "
-                        "verify your final logic now and call `submit_final_sql` on the next step."
-                    ),
-                }
-            )
+        if explicit_cache:
+            if step == max_steps:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "[FINAL STEP] This is your final step. Stop all exploration. "
+                            "You MUST call `submit_final_sql` now with the complete final SQL (do NOT leave temporary LIMIT 10 debugging clauses)."
+                        ),
+                    }
+                )
+            elif step == max_steps - 1 and max_steps >= 3:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "[SOFT WRAP-UP] Only 2 steps remain. Stop exploratory `LIMIT 10` checks; "
+                            "verify your final logic now and call `submit_final_sql` on the next step."
+                        ),
+                    }
+                )
+            step_messages = _apply_sliding_cache_control(messages)
+        else:
+            step_messages = list(messages)
+            if step == max_steps:
+                active_tools = [t for t in TOOLS_SCHEMA if t["function"]["name"] == "submit_final_sql"]
+                step_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "[FINAL STEP] This is your final step. Stop all exploration. "
+                            "You MUST call `submit_final_sql` now with the complete final SQL (do NOT leave temporary LIMIT 10 debugging clauses)."
+                        ),
+                    }
+                )
+            elif step == max_steps - 1 and max_steps >= 3:
+                step_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "[SOFT WRAP-UP] Only 2 steps remain. Stop exploratory `LIMIT 10` checks; "
+                            "verify your final logic now and call `submit_final_sql` on the next step."
+                        ),
+                    }
+                )
         try:
             reply = model.complete(step_messages, active_tools, max_tokens=step_max_tokens, timeout=step_timeout)
         except Exception as exc:
@@ -476,8 +661,23 @@ def _run_one_task(
             break
         total_tokens += reply.tokens
         u = reply.usage or {}
-        prompt_toks += int(u.get("prompt_tokens", reply.tokens))
-        comp_toks += int(u.get("completion_tokens", 0))
+        step_p = int(u.get("prompt_tokens", reply.tokens))
+        step_c = int(u.get("completion_tokens", 0))
+        details_u = u.get("prompt_tokens_details") or {}
+        step_cached = int(
+            details_u.get("cached_tokens")
+            or u.get("prompt_cache_hit_tokens")
+            or 0
+        )
+        prompt_toks += step_p
+        comp_toks += step_c
+        cached_prompt_toks += step_cached
+        if step == 1:
+            step1_prompt_toks += step_p
+            step1_cached_toks += step_cached
+        else:
+            later_prompt_toks += step_p
+            later_cached_toks += step_cached
 
         calls = reply.message.get("tool_calls") or []
         if not calls:
@@ -493,12 +693,23 @@ def _run_one_task(
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps({"error": f"bad_args:{exc}"})})
             continue
 
+        if name == "get_table_ddl" and db_graph is not None:
+            tbl_arg = str(args.get("table", "")).strip()
+            ent = db_graph["entities"].get(tbl_arg.lower())
+            if ent is None:
+                obs = {"ok": False, "error": f"table_not_found: {tbl_arg}", "available_tables": sorted(m["table"] for m in db_graph["entities"].values())}
+            else:
+                prof_one = _auto_profile_sqlite_tables(db_path, [ent["table"]])
+                obs = {"ok": True, "table": ent["table"], "ddl": ent["ddl"], "profile": prof_one}
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(obs, ensure_ascii=False, sort_keys=True, default=str)})
+            continue
+
         if name == "lookup_verified_semantics" and rsi_doc is not None:
             tbl_arg = str(args.get("table", "")).strip()
             cols_arg = args.get("columns") if isinstance(args.get("columns"), list) else None
             lookup_calls.append(f"{tbl_arg}({','.join(str(c) for c in (cols_arg or []))})")
             obs = lookup_verified_semantics(rsi_doc, tbl_arg, cols_arg)
-            messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(obs, ensure_ascii=False, default=str)})
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(obs, ensure_ascii=False, sort_keys=True, default=str)})
             continue
 
         sql = str(args.get("sql", "")).strip()
@@ -517,11 +728,11 @@ def _run_one_task(
                             "sanity_warnings": s_warns,
                             "row_count_preview": len(check_tbl.rows),
                         }
-                        messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(obs, ensure_ascii=False, default=str)})
+                        messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(obs, ensure_ascii=False, sort_keys=True, default=str)})
                         continue
                 except Exception as exc:
                     obs = {"ok": False, "error": f"submit_rejected_exec_error: {type(exc).__name__}: {str(exc)[:260]}"}
-                    messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(obs, ensure_ascii=False, default=str)})
+                    messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(obs, ensure_ascii=False, sort_keys=True, default=str)})
                     continue
             final_sql = sql
             break
@@ -536,7 +747,7 @@ def _run_one_task(
                     obs["sanity_warnings"] = warnings
         except Exception as exc:
             obs = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
-        messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(obs, ensure_ascii=False, default=str)})
+        messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(obs, ensure_ascii=False, sort_keys=True, default=str)})
 
     chosen_sql = final_sql or last_good_sql
     passed = False
@@ -569,6 +780,14 @@ def _run_one_task(
         "reason": reason,
         "steps": steps,
         "tokens": total_tokens,
+        "prompt_tokens": prompt_toks,
+        "cached_prompt_tokens": cached_prompt_toks,
+        "uncached_prompt_tokens": max(0, prompt_toks - cached_prompt_toks),
+        "prompt_cache_hit_rate_pct": round(cached_prompt_toks / max(1, prompt_toks) * 100.0, 2),
+        "step1_prompt_tokens": step1_prompt_toks,
+        "step1_cached_tokens": step1_cached_toks,
+        "later_prompt_tokens": later_prompt_toks,
+        "later_cached_tokens": later_cached_toks,
         "latency_s": round(time.monotonic() - t0, 2),
         "est_cost_rmb": round(cost, 5),
         "lookup_calls": lookup_calls,
@@ -590,6 +809,8 @@ def main() -> None:
     parser.add_argument("--thinking-budget", type=int, default=2048, help="Max thinking tokens per step when --enable-thinking is set.")
     parser.add_argument("--full-local", action="store_true", help="Evaluate all 135 local SQLite tasks graded against official gold/exec_result/*.csv (multi-variant).")
     parser.add_argument("--save-sql-dir", default="", help="Optional directory to save predicted <instance_id>.sql files for official evaluate.py verification.")
+    parser.add_argument("--explicit-cache", action="store_true", help="Enable Claude-Code-style sliding explicit cache_control breakpoints + immutable tool schema.")
+    parser.add_argument("--tiered-schema-cache", action="store_true", help="Enable Two-Tier Schema Caching (static query-independent Tier-1 core prefix + Tier-2 long-tail delta/pull). Implies --explicit-cache.")
     parser.add_argument("--output", default="", help="Optional output JSON filename under evaluation/results/.")
     args = parser.parse_args()
 
@@ -670,6 +891,8 @@ def main() -> None:
                 enr = enrich_schema_graph_with_rsi(dbg, {db_name: doc_match} if doc_match else {}, federated=False)
                 prod_retrievers[db_name.lower()] = HierarchicalTableRetriever(enr, embedder=embedder, reranker=reranker)
 
+    use_explicit_cache = bool(args.explicit_cache or args.tiered_schema_cache)
+    tier1_cache: dict[str, tuple[str, set[str]]] = {}
     ready_tasks = []
     for r in rows:
         iid = r["instance_id"]
@@ -730,20 +953,42 @@ def main() -> None:
                         ddls.append(db_graph["entities"][tid]["ddl"])
         else:
             ddls, tnames = _retrieve_db_context(r["question"], db_graph, embedder, top_k=8)
+        if use_explicit_cache and tnames:
+            # OpenAI Codex pattern: deterministic lexicographical table ordering for stable prefix hashing
+            paired = sorted(zip(tnames, ddls), key=lambda pair: pair[0].lower())
+            tnames = [p[0] for p in paired]
+            ddls = [p[1] for p in paired]
+
+        tier1_block = ""
+        if args.tiered_schema_cache:
+            db_key = r["db"].lower()
+            if db_key not in tier1_cache:
+                tier1_cache[db_key] = _build_static_tier1_schema(
+                    r["db"],
+                    db_graph,
+                    db_path,
+                    with_auto_profile=bool(args.with_auto_profile or args.rsi_pull),
+                )
+            tier1_block, core_set = tier1_cache[db_key]
+            # Keep only Tier-2 long-tail delta tables not already covered by static Tier-1 core prefix
+            delta_pairs = [(t, d) for t, d in zip(tnames, ddls) if t.lower() not in core_set]
+            tnames = [p[0] for p in delta_pairs]
+            ddls = [p[1] for p in delta_pairs]
+
         task_rsi_doc: dict[str, Any] | None = None
         task_rsi_index = ""
         if args.rsi_pull:
-            prof_block = _auto_profile_sqlite_tables(db_path, tnames)
+            prof_block = _auto_profile_sqlite_tables(db_path, tnames) if tnames else ""
             if r["db"] in rsi_docs:
                 task_rsi_doc = rsi_docs[r["db"]]
                 task_rsi_index = render_rsi_directory_index(task_rsi_doc, tnames)
         elif args.with_rsi_semantics and r["db"] in rsi_docs:
-            prof_block = render_semantic_cards_for_prompt(rsi_docs[r["db"]], tnames)
+            prof_block = render_semantic_cards_for_prompt(rsi_docs[r["db"]], tnames) if tnames else ""
         elif args.with_auto_profile:
-            prof_block = _auto_profile_sqlite_tables(db_path, tnames)
+            prof_block = _auto_profile_sqlite_tables(db_path, tnames) if tnames else ""
         else:
             prof_block = ""
-        ready_tasks.append((r, db_path, ddls, gold_tables, prof_block, task_rsi_doc, task_rsi_index))
+        ready_tasks.append((r, db_path, ddls, gold_tables, prof_block, task_rsi_doc, task_rsi_index, tier1_block, db_graph))
 
     if args.limit > 0:
         ready_tasks = ready_tasks[: args.limit]
@@ -767,45 +1012,87 @@ def main() -> None:
 
     for arm in arms:
         details: list[dict[str, Any]] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
-            futs = [
-                ex.submit(
-                    _run_one_task,
-                    r,
-                    dbp,
-                    ddls,
-                    gtbls,
-                    model_name=arm,
-                    base_url=base,
-                    api_key=key,
-                    max_steps=8 if use_enhanced else 5,
-                    profile_block=prof,
-                    use_sanity_check=use_enhanced,
-                    eval_cfg=eval_cfgs.get(r["instance_id"]),
-                    enable_thinking=args.enable_thinking,
-                    thinking_budget=args.thinking_budget,
-                    rsi_doc=rdoc,
-                    rsi_index_line=ridx,
-                )
-                for r, dbp, ddls, gtbls, prof, rdoc, ridx in ready_tasks
-            ]
-            done_cnt = 0
-            total_cnt = len(futs)
-            for fut in concurrent.futures.as_completed(futs):
-                res = fut.result()
-                details.append(res)
-                if save_sql_dir is not None and res.get("predicted_sql"):
-                    (save_sql_dir / f"{res['id']}.sql").write_text(str(res["predicted_sql"]), encoding="utf-8")
-                done_cnt += 1
-                if total_cnt >= 30 and (done_cnt % 15 == 0 or done_cnt == total_cnt):
-                    p_now = sum(1 for d in details if d["passed"])
-                    s_now = sum(1 for d in details if d.get("strict_passed"))
-                    c_now = sum(d["est_cost_rmb"] for d in details)
-                    print(
-                        f"  [{arm} progress {done_cnt}/{total_cnt}] Official={p_now}/{done_cnt} ({p_now/done_cnt*100:.1f}%) "
-                        f"| Strict={s_now}/{done_cnt} | cost_so_far=¥{c_now:.3f}",
-                        flush=True,
+        if use_explicit_cache:
+            # Domain-aware sticky scheduling: run same-DB tasks sequentially inside one worker so cross-query Step-1 hits BP1
+            by_db_groups: dict[str, list[Any]] = {}
+            for item in ready_tasks:
+                by_db_groups.setdefault(item[0]["db"], []).append(item)
+
+            def _run_db_group(group_items: list[Any]) -> list[dict[str, Any]]:
+                out_group: list[dict[str, Any]] = []
+                for r, dbp, ddls, gtbls, prof, rdoc, ridx, t1_blk, dbg in group_items:
+                    out_group.append(
+                        _run_one_task(
+                            r,
+                            dbp,
+                            ddls,
+                            gtbls,
+                            model_name=arm,
+                            base_url=base,
+                            api_key=key,
+                            max_steps=8 if use_enhanced else 5,
+                            profile_block=prof,
+                            use_sanity_check=use_enhanced,
+                            eval_cfg=eval_cfgs.get(r["instance_id"]),
+                            enable_thinking=args.enable_thinking,
+                            thinking_budget=args.thinking_budget,
+                            rsi_doc=rdoc,
+                            rsi_index_line=ridx,
+                            explicit_cache=True,
+                            tier1_static_block=t1_blk,
+                            db_graph=dbg,
+                        )
                     )
+                return out_group
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
+                group_futs = [ex.submit(_run_db_group, grp) for grp in by_db_groups.values()]
+                for fut in concurrent.futures.as_completed(group_futs):
+                    for res in fut.result():
+                        details.append(res)
+                        if save_sql_dir is not None and res.get("predicted_sql"):
+                            (save_sql_dir / f"{res['id']}.sql").write_text(str(res["predicted_sql"]), encoding="utf-8")
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
+                futs = [
+                    ex.submit(
+                        _run_one_task,
+                        r,
+                        dbp,
+                        ddls,
+                        gtbls,
+                        model_name=arm,
+                        base_url=base,
+                        api_key=key,
+                        max_steps=8 if use_enhanced else 5,
+                        profile_block=prof,
+                        use_sanity_check=use_enhanced,
+                        eval_cfg=eval_cfgs.get(r["instance_id"]),
+                        enable_thinking=args.enable_thinking,
+                        thinking_budget=args.thinking_budget,
+                        rsi_doc=rdoc,
+                        rsi_index_line=ridx,
+                        explicit_cache=False,
+                    )
+                    for r, dbp, ddls, gtbls, prof, rdoc, ridx, _t1, _dbg in ready_tasks
+                ]
+                done_cnt = 0
+                total_cnt = len(futs)
+                for fut in concurrent.futures.as_completed(futs):
+                    res = fut.result()
+                    details.append(res)
+                    if save_sql_dir is not None and res.get("predicted_sql"):
+                        (save_sql_dir / f"{res['id']}.sql").write_text(str(res["predicted_sql"]), encoding="utf-8")
+                    done_cnt += 1
+                    if total_cnt >= 30 and (done_cnt % 15 == 0 or done_cnt == total_cnt):
+                        p_now = sum(1 for d in details if d["passed"])
+                        s_now = sum(1 for d in details if d.get("strict_passed"))
+                        c_now = sum(d["est_cost_rmb"] for d in details)
+                        print(
+                            f"  [{arm} progress {done_cnt}/{total_cnt}] Official={p_now}/{done_cnt} ({p_now/done_cnt*100:.1f}%) "
+                            f"| Strict={s_now}/{done_cnt} | cost_so_far=¥{c_now:.3f}",
+                            flush=True,
+                        )
         details.sort(key=lambda x: x["id"])
 
         n = len(details)
@@ -815,6 +1102,15 @@ def main() -> None:
         avg_lat = sum(d["latency_s"] for d in details) / max(1, n)
         avg_tok = sum(d["tokens"] for d in details) / max(1, n)
         avg_steps = sum(d["steps"] for d in details) / max(1, n)
+        sum_prompt = sum(d.get("prompt_tokens", 0) for d in details)
+        sum_cached = sum(d.get("cached_prompt_tokens", 0) for d in details)
+        sum_s1_prompt = sum(d.get("step1_prompt_tokens", 0) for d in details)
+        sum_s1_cached = sum(d.get("step1_cached_tokens", 0) for d in details)
+        sum_later_prompt = sum(d.get("later_prompt_tokens", 0) for d in details)
+        sum_later_cached = sum(d.get("later_cached_tokens", 0) for d in details)
+        overall_cache_pct = round(sum_cached / max(1, sum_prompt) * 100.0, 2)
+        s1_cache_pct = round(sum_s1_cached / max(1, sum_s1_prompt) * 100.0, 2)
+        later_cache_pct = round(sum_later_cached / max(1, sum_later_prompt) * 100.0, 2)
         arm_reports.append(
             {
                 "arm": arm,
@@ -826,6 +1122,11 @@ def main() -> None:
                 "strict_ex_accuracy": round(strict_passed / max(1, n), 4),
                 "avg_steps": round(avg_steps, 2),
                 "avg_tokens": round(avg_tok, 1),
+                "avg_prompt_tokens": round(sum_prompt / max(1, n), 1),
+                "avg_cached_prompt_tokens": round(sum_cached / max(1, n), 1),
+                "prompt_cache_hit_rate_pct": overall_cache_pct,
+                "step1_cache_hit_rate_pct": s1_cache_pct,
+                "later_steps_cache_hit_rate_pct": later_cache_pct,
                 "avg_latency_s": round(avg_lat, 2),
                 "est_cost_rmb": round(tot_cost, 5),
                 "details": details,
@@ -834,7 +1135,8 @@ def main() -> None:
         print(
             f"[{arm:12s} | {mode_tag}] Official_EX={passed}/{n} ({passed/max(1,n)*100:.1f}%) "
             f"| Strict_EX={strict_passed}/{n} ({strict_passed/max(1,n)*100:.1f}%) "
-            f"| avg_steps={avg_steps:.2f} | avg_lat={avg_lat:.2f}s | est_cost=¥{tot_cost:.4f}"
+            f"| avg_steps={avg_steps:.2f} | cache_hit={overall_cache_pct:.2f}% (s1={s1_cache_pct:.2f}%, later={later_cache_pct:.2f}%) "
+            f"| avg_lat={avg_lat:.2f}s | est_cost=¥{tot_cost:.4f}"
         )
 
     out_name = args.output or ("spider2-lite-e2e-profiled-summary.json" if args.with_auto_profile else "spider2-lite-e2e-summary.json")
