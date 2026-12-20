@@ -53,8 +53,14 @@ def extract_skill_from_session(
         plan_meta = final.get("plan") or {}
         if "comparison" in plan_meta:
             kind = "comparison_plan"
+            comp_bp = dict(plan_meta["comparison"])
+            preset = (plan_meta.get("time_resolution") or {}).get("preset")
+            if preset:
+                comp_bp["time_preset"] = preset
+                comp_bp["before"] = None
+                comp_bp["after"] = None
             blueprint = {
-                "comparison": plan_meta["comparison"],
+                "comparison": comp_bp,
                 "output_plan": final.get("output_plan"),
                 "source_question": state.question,
             }
@@ -121,6 +127,8 @@ def execute_skill(
     if kind == "comparison_plan":
         comp = ComparisonPlan.model_validate(bp["comparison"])
         updates = {}
+        if params.before or params.after:
+            updates["time_preset"] = None
         if params.before:
             updates["before"] = params.before
         if params.after:
@@ -128,6 +136,10 @@ def execute_skill(
         if params.filters:
             updates["filters"] = {**comp.filters, **params.filters}
         comp = comp.model_copy(update=updates)
+        comp = ComparisonPlan.model_validate(comp.model_dump())
+        if bp.get("output_plan"):
+            state.output_plan = OutputPlan.model_validate(bp["output_plan"])
+            state.output_origin = "skill_blueprint"
         obs = tools.call(state, "execute_comparison", {"comparison": comp.model_dump(mode="json")})
         tools.call(state, "finalize_analysis", {"artifact": obs["artifact"]})
         store.save(state)

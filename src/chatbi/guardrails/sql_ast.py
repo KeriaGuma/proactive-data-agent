@@ -6,6 +6,7 @@ Unlike ad-hoc benchmark heuristics, all rules are driven by relational grain met
 from __future__ import annotations
 
 import re
+from datetime import date, timedelta
 from typing import Any, Literal
 
 import sqlglot
@@ -261,6 +262,133 @@ def _has_row_sensitive_agg(select: exp.Select) -> bool:
         for cnt in proj.find_all(exp.Count):
             if not isinstance(cnt.this, exp.Distinct) and not cnt.args.get("distinct"):
                 return True
+    return False
+
+
+_ISO_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_DATE_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
+_VOLATILE_CLOCK_NAMES = frozenset({"now", "today", "getdate", "current_date", "current_timestamp", "localtime", "localtimestamp"})
+_YEARLESS_PARTS = frozenset({"month", "quarter", "week", "doy"})
+_YEAR_PARTS = frozenset({"year", "isoyear"})
+
+
+def _resolve_group_expr(select: exp.Select, item: exp.Expression) -> exp.Expression:
+    """Resolve GROUP BY ordinal (1-based) or SELECT alias back to the underlying projection expression."""
+    selections = select.selects
+    if isinstance(item, exp.Literal) and item.is_int:
+        idx = int(item.this) - 1
+        if 0 <= idx < len(selections):
+            proj = selections[idx]
+            return proj.this if isinstance(proj, exp.Alias) else proj
+    if isinstance(item, exp.Column) and not item.table:
+        for proj in selections:
+            if isinstance(proj, exp.Alias) and proj.alias.lower() == item.name.lower():
+                return proj.this
+    return item
+
+
+def _is_yearless_period_expr(expr: exp.Expression) -> bool:
+    """Return True if expression extracts month/quarter/week WITHOUT retaining year (e.g. MONTH(ts), '%m')."""
+    node = _unwrap(expr)
+    if node is None:
+        return False
+    if isinstance(node, (exp.Month, exp.Quarter, exp.Week)):
+        return True
+    if isinstance(node, exp.Extract):
+        part = str(node.this or "").strip().strip("'\"").lower()
+        return part in _YEARLESS_PARTS
+    if isinstance(node, exp.Anonymous) and node.name.lower() == "date_part":
+        args = node.expressions or []
+        if args and (_lit_str(args[0]) or "").lower() in _YEARLESS_PARTS:
+            return True
+    if isinstance(node, exp.TimeToStr):
+        fmt = _lit_str(node.args.get("format")) or ""
+        has_year = any(tok in fmt for tok in ("%Y", "%y", "%G", "%g"))
+        has_subyear = any(tok in fmt for tok in ("%m", "%b", "%B", "%W", "%U", "%V", "%j"))
+        return has_subyear and not has_year
+    if isinstance(node, exp.ToChar):
+        fmt = (_lit_str(node.args.get("format")) or "").upper()
+        has_year = "YY" in fmt
+        has_subyear = any(tok in fmt for tok in ("MM", "MON", "Q", "WW", "IW"))
+        return has_subyear and not has_year
+    return False
+
+
+def _has_year_dimension_expr(expr: exp.Expression) -> bool:
+    """Return True if expression retains calendar year (e.g. YEAR(ts), '%Y-%m', DATE_TRUNC)."""
+    node = _unwrap(expr)
+    if node is None:
+        return False
+    if isinstance(node, (exp.Year, exp.DateTrunc, exp.TimestampTrunc)):
+        return True
+    if isinstance(node, exp.Extract):
+        part = str(node.this or "").strip().strip("'\"").lower()
+        return part in _YEAR_PARTS
+    if isinstance(node, exp.Anonymous) and node.name.lower() == "date_part":
+        args = node.expressions or []
+        if args and (_lit_str(args[0]) or "").lower() in _YEAR_PARTS:
+            return True
+    if isinstance(node, exp.TimeToStr):
+        fmt = _lit_str(node.args.get("format")) or ""
+        return any(tok in fmt for tok in ("%Y", "%y", "%G", "%g"))
+    if isinstance(node, exp.ToChar):
+        fmt = (_lit_str(node.args.get("format")) or "").upper()
+        return "YY" in fmt
+    return False
+
+
+def _parse_iso_date_prefix(val: str | None) -> date | None:
+    if not val:
+        return None
+    m = _ISO_DATE_PREFIX_RE.match(val.strip())
+    if not m:
+        return None
+    try:
+        return date.fromisoformat(m.group(1))
+    except ValueError:
+        return None
+
+
+def _bounded_to_single_year(tree: exp.Expression) -> bool:
+    """Check whether predicates in the query restrict time filters to a single calendar year."""
+    lows: list[date] = []
+    highs_incl: list[date] = []
+    for sel in tree.find_all(exp.Select):
+        for atom in _select_predicates(sel):
+            # Explicit YEAR(col) = 2018 / strftime(col, '%Y') = '2018'
+            if isinstance(atom, exp.EQ):
+                if _has_year_dimension_expr(atom.this) and _lit_str(atom.expression):
+                    return True
+                if _has_year_dimension_expr(atom.expression) and _lit_str(atom.this):
+                    return True
+            if isinstance(atom, exp.Between):
+                lo = _parse_iso_date_prefix(_lit_str(atom.args.get("low")))
+                hi = _parse_iso_date_prefix(_lit_str(atom.args.get("high")))
+                if lo and hi:
+                    lows.append(lo)
+                    highs_incl.append(hi)
+            elif isinstance(atom, (exp.GTE, exp.GT)):
+                d = _parse_iso_date_prefix(_lit_str(atom.expression))
+                if d:
+                    lows.append(d)
+            elif isinstance(atom, exp.LT):
+                raw = _lit_str(atom.expression)
+                d = _parse_iso_date_prefix(raw)
+                if d:
+                    # Exclusive '< 2019-01-01' covers up to 2018-12-31
+                    highs_incl.append(d - timedelta(days=1) if raw and len(raw.strip()) == 10 else d)
+            elif isinstance(atom, exp.LTE):
+                d = _parse_iso_date_prefix(_lit_str(atom.expression))
+                if d:
+                    highs_incl.append(d)
+    if lows and highs_incl:
+        return max(lows).year == min(highs_incl).year
+    return False
+
+
+def _is_cast_to_date(expr: exp.Expression | None) -> bool:
+    if isinstance(expr, exp.Cast):
+        return str(expr.to).strip().upper() == "DATE"
     return False
 
 
@@ -523,5 +651,83 @@ def inspect_sql_semantics(
                 suggested_fix=f"将时间过滤字段 {', '.join(sorted(used_date_cols))} 替换为指标 {contract.metric} 的规范归属字段 {expected_time}",
             )
 
-    add("semantic_coverage", "not_covered", "已完成通用 AST 扇出放大、实体状态与时间归属护栏检查；自由 SQL 任意代数等价性不做过度宣称")
+    # 4. Temporal Safety Guardrails (Meituan-aligned: no volatile system clock, no cross-year month collision, no BETWEEN tail truncation)
+    clock_hit: tuple[str, exp.Expression] | None = None
+    for node in tree.walk():
+        if isinstance(node, (exp.CurrentDate, exp.CurrentTimestamp, exp.CurrentTime)):
+            clock_hit = (node.sql(dialect=dialect), node)
+            break
+        if isinstance(node, exp.Anonymous) and node.name.lower() in _VOLATILE_CLOCK_NAMES:
+            clock_hit = (node.name, node)
+            break
+    if clock_hit is not None:
+        clk_name, clk_node = clock_hit
+        parent_sel = clk_node.find_ancestor(exp.Select)
+        scope_name = _select_scope_name(parent_sel) if parent_sel else "main_query"
+        line_no = _find_line(sql, [clk_name], scope_hint=scope_name)
+        add(
+            "volatile_clock_function",
+            "failed",
+            f"检测到易变系统时钟函数 {clk_name}：数仓数据窗口可能与宿主机当前年份不同步，直接使用系统时间会导致查错年份或空集。",
+            severity="hard",
+            location={
+                "scope": scope_name,
+                "line": line_no,
+                "snippet": _snippet(parent_sel, dialect) if parent_sel else sql[:140],
+            },
+            suggested_fix="移除系统时钟函数，改为基于数仓数据截止日的显式 ISO 日期范围（>= 'YYYY-MM-DD' AND < 'YYYY-MM-DD'），或使用 execute_comparison(time_preset=...)。",
+        )
+
+    single_year_bounded = _bounded_to_single_year(tree)
+    for select in tree.find_all(exp.Select):
+        group = select.args.get("group")
+        if not group:
+            continue
+        resolved_groups = [_resolve_group_expr(select, g) for g in (group.expressions or [])]
+        yearless_nodes = [g for g in resolved_groups if _is_yearless_period_expr(g)]
+        has_year_group = any(_has_year_dimension_expr(g) for g in resolved_groups)
+        if yearless_nodes and not has_year_group and not single_year_bounded:
+            scope_name = _select_scope_name(select)
+            offending = _snippet(yearless_nodes[0], dialect, max_len=80)
+            line_no = _find_line(sql, ["GROUP", offending.split("(")[0]], scope_hint=scope_name)
+            add(
+                "cross_year_month_collision",
+                "failed",
+                f"检测到跨年纯周期分组混叠风险：GROUP BY 仅包含不含年份的周期表达式 `{offending}` 且未限定单一自然年，会把去年同月/同周与今年数据混叠求和。",
+                severity="hard",
+                location={
+                    "scope": scope_name,
+                    "line": line_no,
+                    "snippet": _snippet(select, dialect),
+                },
+                suggested_fix="改用带年份的分组键（如 strftime(col, '%Y-%m') 或同时按 YEAR 与 MONTH 分组），或在 WHERE 中显式限定单一自然年范围。",
+            )
+            break
+
+    for between in tree.find_all(exp.Between):
+        low_s = _lit_str(between.args.get("low")) or ""
+        high_s = _lit_str(between.args.get("high")) or ""
+        if (
+            _ISO_DATE_ONLY_RE.match(low_s.strip())
+            and _ISO_DATE_ONLY_RE.match(high_s.strip())
+            and not _is_cast_to_date(between.this)
+        ):
+            parent_sel = between.find_ancestor(exp.Select)
+            scope_name = _select_scope_name(parent_sel) if parent_sel else "main_query"
+            line_no = _find_line(sql, ["BETWEEN", high_s], scope_hint=scope_name)
+            add(
+                "date_between_tail_truncation",
+                "failed",
+                f"检测到在非 DATE 强转列上使用 `BETWEEN '{low_s}' AND '{high_s}'`：若该列为 TIMESTAMP，将漏掉结束日 {high_s} 当天 00:00:01–23:59:59 的全部数据。",
+                severity="soft",
+                location={
+                    "scope": scope_name,
+                    "line": line_no,
+                    "snippet": _snippet(between, dialect),
+                },
+                suggested_fix=f"改用左闭右开区间：col >= '{low_s}' AND col < '<{high_s} 的次日 YYYY-MM-DD>'。",
+            )
+            break
+
+    add("semantic_coverage", "not_covered", "已完成通用 AST 扇出放大、实体状态、时间归属与跨年时间安全护栏检查；自由 SQL 任意代数等价性不做过度宣称")
     return checks

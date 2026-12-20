@@ -339,6 +339,7 @@ class InvestigationTools:
             metric=goal.metric,
             before=goal.before,
             after=goal.after,
+            allow_unequal_span=True,
             dimensions=[req.dimension],
             filters=filters,
             columns=[

@@ -1,16 +1,28 @@
 """Two-period comparison plan compiler with FULL OUTER JOIN, growth, and share-of-delta."""
 from __future__ import annotations
 
+from datetime import date, timedelta
+
 from sqlglot import exp
 
 from chatbi.contracts import ComparisonPlan, OutputColumn, OutputOrder, OutputPlan, Plan
 from chatbi.guardrails.output import metric_identity, validate_plan
 
 MEASURES = {"before", "after", "delta", "growth", "contribution"}
+_WEEKDAY_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
 
-def compile_comparison(catalog, plan: ComparisonPlan):
+def _period_label(start_str: str, end_str: str) -> str:
+    s = date.fromisoformat(start_str)
+    e_incl = date.fromisoformat(end_str) - timedelta(days=1)
+    days = (date.fromisoformat(end_str) - s).days
+    return f"{s}({_WEEKDAY_ZH[s.weekday()]})~{e_incl}({_WEEKDAY_ZH[e_incl.weekday()]})[{days}天]"
+
+
+def compile_comparison(catalog, plan: ComparisonPlan, *, time_resolution: dict | None = None):
     plan = catalog.normalize(plan)
+    if plan.before is None or plan.after is None:
+        raise ValueError("comparison_plan: 未解析 before/after 时间窗口；请先通过 resolve_comparison_preset 解析 time_preset")
     if plan.metric not in catalog.additive_metrics:
         raise ValueError("comparison_coverage: 仅支持可加指标，去重、均值和比率不能直接做分组差额贡献")
     roles = [c.role for c in plan.columns]
@@ -97,11 +109,33 @@ def compile_comparison(catalog, plan: ComparisonPlan):
     if plan.limit:
         sql += f" LIMIT {plan.limit}"
 
+    before_lbl = _period_label(plan.before.start, plan.before.end)
+    after_lbl = _period_label(plan.after.start, plan.after.end)
     checks.append(
         {
             "name": "comparison_plan",
             "status": "passed",
-            "detail": "同指标两期完整对比；缺失组按 0 处理，基期 0 增长率为 NULL，排序与 Top N 在完整候选集执行。",
+            "detail": (
+                f"同指标两期完整对比（before={before_lbl}, after={after_lbl}）；"
+                "缺失组按 0 处理，基期 0 增长率为 NULL，排序与 Top N 在完整候选集执行。"
+            ),
         }
     )
-    return sql, output, {"before": periods[0], "after": periods[1], "comparison": plan.model_dump(mode="json")}, checks
+    if time_resolution:
+        checks.append(
+            {
+                "name": "deterministic_time_preset",
+                "status": "passed",
+                "detail": (
+                    f"由脚本按数仓水位线 {time_resolution.get('watermark_date')} 确定性解析 "
+                    f"preset={time_resolution.get('preset')}：before={before_lbl}，after={after_lbl}"
+                ),
+            }
+        )
+    meta = {
+        "before": periods[0],
+        "after": periods[1],
+        "comparison": plan.model_dump(mode="json"),
+        **({"time_resolution": time_resolution} if time_resolution else {}),
+    }
+    return sql, output, meta, checks

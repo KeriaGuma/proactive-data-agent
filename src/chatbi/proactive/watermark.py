@@ -6,11 +6,37 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
-from chatbi.contracts import Period, Plan, State
+from chatbi.contracts import ComparisonPreset, Period, Plan, State
 from chatbi.engine.database import Database
 from chatbi.guardrails.semantics import Catalog
 from chatbi.ontology.model import BusinessOntology, MonitorRule
 from chatbi.orchestration.investigation import AnalyzeDimension, InvestigationTools
+
+_WEEKDAY_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def _shift_year_clamped(d: date, years: int) -> date:
+    """Shift a calendar date by `years`, clamping Feb 29 -> Feb 28 on non-leap years."""
+    target_year = d.year + years
+    try:
+        return d.replace(year=target_year)
+    except ValueError:
+        return date(target_year, d.month, 28)
+
+
+def _format_period_calendar(period: Period) -> dict[str, Any]:
+    """Deterministically annotate inclusive date bounds, span days, and weekdays (never LLM-computed)."""
+    s = date.fromisoformat(period.start)
+    e_excl = date.fromisoformat(period.end)
+    e_incl = e_excl - timedelta(days=1)
+    return {
+        "start": period.start,
+        "end_exclusive": period.end,
+        "end_inclusive": str(e_incl),
+        "days": (e_excl - s).days,
+        "start_weekday": _WEEKDAY_ZH[s.weekday()],
+        "end_weekday": _WEEKDAY_ZH[e_incl.weekday()],
+    }
 
 
 def _month_bounds(year: int, month: int) -> tuple[date, date]:
@@ -22,6 +48,85 @@ def _month_bounds(year: int, month: int) -> tuple[date, date]:
 
 def _prev_month(year: int, month: int) -> tuple[int, int]:
     return (year - 1, 12) if month == 1 else (year, month - 1)
+
+
+def resolve_comparison_preset(
+    db: Database,
+    catalog: Catalog,
+    preset: ComparisonPreset,
+    *,
+    min_observed_days: int = 25,
+) -> tuple[Period, Period, dict[str, Any]]:
+    """Deterministically resolve semantic comparison presets from live warehouse watermark (zero LLM date math)."""
+    wm: date | None = None
+    try:
+        wm = query_warehouse_watermark(db)
+    except Exception:
+        wm = None
+    fallback_wm = catalog.spec.end - timedelta(days=1)
+    anchor = wm if (wm is not None and catalog.spec.start <= wm <= fallback_wm) else fallback_wm
+
+    if preset == "yoy_ytd":
+        a_start = date(anchor.year, 1, 1)
+        a_end = anchor + timedelta(days=1)
+        b_start = date(anchor.year - 1, 1, 1)
+        b_end = _shift_year_clamped(anchor, -1) + timedelta(days=1)
+    elif preset == "rolling_7d_wow":
+        a_end = anchor + timedelta(days=1)
+        a_start = a_end - timedelta(days=7)
+        b_end = a_start
+        b_start = b_end - timedelta(days=7)
+    elif preset == "mtd_vs_prev":
+        a_start = date(anchor.year, anchor.month, 1)
+        a_end = anchor + timedelta(days=1)
+        span_days = (a_end - a_start).days
+        py, pm = _prev_month(anchor.year, anchor.month)
+        b_start, prev_full_end = _month_bounds(py, pm)
+        b_end = min(prev_full_end, b_start + timedelta(days=span_days))
+    elif preset in {"rolling_mom", "yoy_last_month"}:
+        y, m = anchor.year, anchor.month
+        a_start, a_end = _month_bounds(y, m)
+        try:
+            obs_sql = (
+                "SELECT COUNT(DISTINCT CAST(o.order_purchase_timestamp AS DATE)) AS d "
+                "FROM orders o WHERE o.order_status NOT IN ('canceled', 'unavailable') "
+                "AND EXISTS (SELECT 1 FROM order_items i WHERE i.order_id = o.order_id) "
+                f"AND o.order_purchase_timestamp >= TIMESTAMP '{a_start}' "
+                f"AND o.order_purchase_timestamp < TIMESTAMP '{a_end}'"
+            )
+            obs_days = int(db.execute(obs_sql).rows[0][0] or 0)
+            if obs_days < min_observed_days:
+                py, pm = _prev_month(y, m)
+                cand_start, cand_end = _month_bounds(py, pm)
+                cand_obs = int(
+                    db.execute(
+                        obs_sql.replace(str(a_start), str(cand_start)).replace(str(a_end), str(cand_end))
+                    ).rows[0][0]
+                    or 0
+                )
+                if cand_obs >= min_observed_days:
+                    y, m = py, pm
+                    a_start, a_end = cand_start, cand_end
+        except Exception:
+            pass
+        if preset == "yoy_last_month":
+            b_start, b_end = _month_bounds(y - 1, m)
+        else:
+            by, bm = _prev_month(y, m)
+            b_start, b_end = _month_bounds(by, bm)
+    else:
+        raise ValueError(f"comparison_plan: 不支持的相对周期预设 {preset!r}")
+
+    before = Period(start=str(b_start), end=str(b_end))
+    after = Period(start=str(a_start), end=str(a_end))
+    meta = {
+        "preset": preset,
+        "watermark_date": str(anchor),
+        "watermark_source": "warehouse_live" if wm is not None else "catalog_cutoff",
+        "before_calendar": _format_period_calendar(before),
+        "after_calendar": _format_period_calendar(after),
+    }
+    return before, after, meta
 
 
 def query_warehouse_watermark(db: Database) -> date | None:

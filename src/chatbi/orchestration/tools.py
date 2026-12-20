@@ -123,7 +123,7 @@ SPECS = {
     ),
     "execute_comparison": (
         ComparisonQuery,
-        "一次编译并执行完整两期对比查询（before/after/delta/growth/contribution），包含基期阈值、NULL 排除、排序和 Top N。",
+        "一次编译并执行完整两期对比查询（before/after/delta/growth/contribution），包含基期阈值、NULL 排除、排序和 Top N。同比/环比等相对周期优先传 time_preset（如 yoy_ytd/yoy_last_month/rolling_mom）由脚本按数仓水位线确定性计算窗口。",
     ),
     "execute_cross_source": (
         CrossSourceQuery,
@@ -498,11 +498,25 @@ class Tools:
                 resp["sanity_warnings"] = sanity_warnings
             return resp
         if name == "execute_comparison":
-            sql, output, plan_meta, checks = compile_comparison(self.catalog, obj.comparison)
+            comp_req = obj.comparison
+            time_resolution: dict | None = None
+            if comp_req.time_preset is not None:
+                from chatbi.proactive.watermark import resolve_comparison_preset
+
+                b_period, a_period, time_resolution = resolve_comparison_preset(
+                    self.db, self.catalog, comp_req.time_preset
+                )
+                comp_req = comp_req.model_copy(
+                    update={"before": b_period, "after": a_period, "time_preset": None}
+                )
+                comp_req = ComparisonPlan.model_validate(comp_req.model_dump())
+            sql, output, plan_meta, checks = compile_comparison(
+                self.catalog, comp_req, time_resolution=time_resolution
+            )
             self.bind_output(state, output, {})
             state.workflow_data["output_locked"] = True
             table, cache_hit = self._execute_with_memo(
-                state, "planned_comparison", obj.comparison.model_dump(mode="json"), sql
+                state, "planned_comparison", comp_req.model_dump(mode="json"), sql
             )
             payload = {
                 "table": table,
@@ -514,11 +528,12 @@ class Tools:
                 "data_identity": self.db.identity(),
                 "cache_hit": cache_hit,
                 "row_scope": query_scope(sql, self.db.dialect),
-                "output_bindings": {c.name: c.name for c in obj.comparison.columns},
+                "output_bindings": {c.name: c.name for c in comp_req.columns},
+                **({"time_resolution": time_resolution} if time_resolution else {}),
             }
             aid = self.store.put(state, "planned_comparison", payload)
             state.plans.extend([{"artifact": aid, **plan_meta["before"]}, {"artifact": aid, **plan_meta["after"]}])
-            return {
+            resp = {
                 "artifact": aid,
                 "columns": table.columns,
                 "preview": table.rows[:20],
@@ -528,6 +543,9 @@ class Tools:
                 "checks": checks,
                 "sql": sql,
             }
+            if time_resolution:
+                resp["time_resolution"] = time_resolution
+            return resp
         if name == "execute_cross_source":
             reg = self.source_registry()
             rule, mapping, base_plan, sources = reg.prepare(obj.cross_source, self.catalog)

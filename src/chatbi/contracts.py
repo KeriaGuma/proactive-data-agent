@@ -90,6 +90,15 @@ class Period(Strict):
     end: str = Field(description="Exclusive end date YYYY-MM-DD")
 
 
+ComparisonPreset = Literal[
+    "yoy_ytd",
+    "yoy_last_month",
+    "rolling_mom",
+    "mtd_vs_prev",
+    "rolling_7d_wow",
+]
+
+
 class ComparisonColumn(Strict):
     name: str = Field(min_length=1, max_length=64)
     role: str
@@ -102,8 +111,20 @@ class ComparisonSort(Strict):
 
 class ComparisonPlan(Strict):
     metric: str
-    before: Period
-    after: Period
+    before: Period | None = None
+    after: Period | None = None
+    time_preset: ComparisonPreset | None = Field(
+        default=None,
+        description=(
+            "推荐用于同比/环比等相对周期对比（如 yoy_ytd 今年迄今同比去年同期、yoy_last_month 最新完整月同比、"
+            "rolling_mom 最新完整月环比、mtd_vs_prev 当月截至水位线环比、rolling_7d_wow 近7天环比）。"
+            "传入 time_preset 时由系统按数仓最新水位线确定性计算 (before, after)，禁止同时手填 before/after。"
+        ),
+    )
+    allow_unequal_span: bool = Field(
+        default=False,
+        description="默认拒绝跨度差超过 3 天的不等长两期对比（防今年 YTD 与去年全年错位）；仅当业务明确要求时设为 true。",
+    )
     dimensions: list[str] = Field(default_factory=list, max_length=2)
     filters: dict[str, str] = Field(default_factory=dict)
     exclude_nulls: list[str] = Field(default_factory=list)
@@ -113,6 +134,44 @@ class ComparisonPlan(Strict):
     limit: int | None = Field(default=None, ge=1, le=1000)
     evidence: str = Field(min_length=1, max_length=500)
     version: str = "olist-v0.1"
+
+    @model_validator(mode="after")
+    def validate_periods(self) -> ComparisonPlan:
+        has_before = self.before is not None
+        has_after = self.after is not None
+        if self.time_preset is not None:
+            if has_before or has_after:
+                raise ValueError("comparison_plan: time_preset 与手动 before/after 不可同时传入；请二选一")
+            return self
+        if not (has_before and has_after):
+            raise ValueError("comparison_plan: 必须提供成对的 before/after 或使用 time_preset")
+        assert self.before is not None and self.after is not None
+        parsed: list[tuple[date, date]] = []
+        for label, p in (("before", self.before), ("after", self.after)):
+            try:
+                s, e = date.fromisoformat(p.start), date.fromisoformat(p.end)
+            except ValueError as exc:
+                raise ValueError(f"comparison_plan: {label} 日期须为 YYYY-MM-DD 格式") from exc
+            if s.isoformat() != p.start or e.isoformat() != p.end:
+                raise ValueError(f"comparison_plan: {label} 日期须为严格 YYYY-MM-DD 格式")
+            if s >= e:
+                raise ValueError(f"comparison_plan: {label} 开始日必须早于结束日（结束日不含）")
+            parsed.append((s, e))
+        (b_start, b_end), (a_start, a_end) = parsed
+        if b_end > a_start:
+            raise ValueError(
+                f"comparison_plan: 两期必须按时间先后排列且不重叠（before={self.before.start}~{self.before.end}, "
+                f"after={self.after.start}~{self.after.end}）；请勿将今年与去年填反"
+            )
+        b_days = (b_end - b_start).days
+        a_days = (a_end - a_start).days
+        if not self.allow_unequal_span and abs(b_days - a_days) > 3:
+            raise ValueError(
+                f"comparison_plan: 两期跨度不等长（before={b_days}天 vs after={a_days}天），"
+                "疑似将未满一年的今年(YTD)与去年全年错位对比；请改用 time_preset='yoy_ytd' 对齐同期窗口，"
+                "或在确认业务确需不等长对比时显式设置 allow_unequal_span=true"
+            )
+        return self
 
 
 Requirement = Literal[
